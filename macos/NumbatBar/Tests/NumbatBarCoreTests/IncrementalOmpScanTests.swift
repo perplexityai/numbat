@@ -45,12 +45,12 @@ import Testing
     @Test func secondScanOnlyRereadsChangedFiles() async throws {
         let cache = IncrementalScanCache()
         let client = NumbatClient(binaryPath: stub, omp: omp, ompCache: cache)
-        let first = try await client.scan().filter { $0.sourceAgent == "omp" }
+        let first = try await client.scan().findings.filter { $0.sourceAgent == "omp" }
         #expect(first.count == 2)
 
         try write("b", at: Date(timeIntervalSince1970: 2_000))
         try write("c", at: Date(timeIntervalSince1970: 1_000))
-        let second = try await client.scan().filter { $0.sourceAgent == "omp" }
+        let second = try await client.scan().findings.filter { $0.sourceAgent == "omp" }
 
         #expect(Set(second.map(\.id)) == ["f-a.jsonl-1000", "f-b.jsonl-2000", "f-c.jsonl-1000"])
         let ompScans = try scanCalls().filter { $0 != "scan --emit findings" }
@@ -72,7 +72,7 @@ import Testing
         let client = NumbatClient(binaryPath: stub, omp: omp, ompCache: IncrementalScanCache())
         _ = try await client.scan()
         try FileManager.default.removeItem(atPath: omp.sessionsDir + "/proj/a.jsonl")
-        let after = try await client.scan().filter { $0.sourceAgent == "omp" }
+        let after = try await client.scan().findings.filter { $0.sourceAgent == "omp" }
         #expect(after.map(\.id) == ["f-b.jsonl-1000"])
     }
 }
