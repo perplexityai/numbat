@@ -10,6 +10,8 @@ struct FindingListView: View {
     let onMuteRule: (String) -> Void
 
     @State private var expanded: Set<String>
+    @State private var cursor: ListNavigation.Item?
+    @FocusState private var focused: Bool
 
     init(groups: [RuleGroup], newIDs: Set<String>, expanded: Set<String> = [], onSelect: @escaping (Finding) -> Void, onAcknowledge: @escaping ([String]) -> Void, onMuteRule: @escaping (String) -> Void) {
         self.groups = groups
@@ -26,20 +28,63 @@ struct FindingListView: View {
                 if group.findings.count == 1, let finding = group.findings.first {
                     FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: false)
                         .contentShape(Rectangle())
+                        .background(highlight(.finding(finding.id)))
                         .onTapGesture { onSelect(finding) }
                         .contextMenu { menu([finding.id], group: group) }
                 } else {
                     groupHeader(group)
+                        .background(highlight(.group(group.id)))
                     if expanded.contains(group.id) {
                         ForEach(group.findings) { finding in
                             FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: true)
                                 .contentShape(Rectangle())
+                                .background(highlight(.finding(finding.id)))
                                 .onTapGesture { onSelect(finding) }
                                 .contextMenu { menu([finding.id], group: group) }
                         }
                     }
                 }
             }
+        }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focused)
+        .onAppear { focused = true }
+        .onKeyPress(.downArrow) { move(1) }
+        .onKeyPress(.upArrow) { move(-1) }
+        .onKeyPress(.rightArrow) { setExpanded(true) }
+        .onKeyPress(.leftArrow) { setExpanded(false) }
+        .onKeyPress(.return) { activate() }
+    }
+
+    private func highlight(_ item: ListNavigation.Item) -> some View {
+        RoundedRectangle(cornerRadius: 5)
+            .fill(cursor == item ? Color.accentColor.opacity(0.18) : .clear)
+    }
+
+    private func move(_ offset: Int) -> KeyPress.Result {
+        cursor = ListNavigation.move(from: cursor, by: offset, in: ListNavigation.items(groups, expanded: expanded))
+        return .handled
+    }
+
+    private func setExpanded(_ open: Bool) -> KeyPress.Result {
+        guard case .group(let id) = cursor else { return .ignored }
+        withAnimation(.easeOut(duration: 0.15)) {
+            if open { expanded.insert(id) } else { expanded.remove(id) }
+        }
+        return .handled
+    }
+
+    private func activate() -> KeyPress.Result {
+        switch cursor {
+        case .group(let id):
+            return setExpanded(!expanded.contains(id))
+        case .finding(let id):
+            guard let finding = groups.lazy.flatMap(\.findings).first(where: { $0.id == id }) else { return .ignored }
+            onSelect(finding)
+            return .handled
+        case nil:
+            return .ignored
         }
     }
 
