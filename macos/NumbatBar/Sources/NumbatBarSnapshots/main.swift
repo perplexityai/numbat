@@ -54,6 +54,7 @@ nonisolated(unsafe) let scenarios: [Scenario] = [
     Scenario("03-findings", setup: scanned(), view: popover()),
     Scenario("04-group-expanded", setup: scanned(), view: popover(expanded: ["integrity.git_hooks_bypass"])),
     Scenario("05-filter-medium", setup: scanned(), view: popover(filter: .medium)),
+    Scenario("05b-agent-filter-omp", setup: scanned(), view: { AnyView(PopoverView(store: $0, agentFilter: "omp")) }),
     Scenario("06-detail-omp-timeline", setup: scanned(), view: popover(selected: Fixtures.findings[0])),
     Scenario("07-detail-live-command", setup: { service, store in
         service.timelineError = FixtureError()
