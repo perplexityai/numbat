@@ -33,7 +33,7 @@ public enum DisplayNames {
         case "file.write": "wrote"
         case "file.delete": "deleted"
         case "tool.call": "tool"
-        case "tool.result": "tool result"
+        case "tool.result": "output"
         case "session.start": "start"
         case "session.end": "end"
         case "message.reasoning": "thinking"
