@@ -9,9 +9,13 @@ final class FakeService: NumbatService, @unchecked Sendable {
     var timelineResult = Timeline(sessions: [])
     private(set) var scans = 0
 
-    func scan() async throws -> [Finding] {
+    /// Sources reported as failed by every scan (e.g. ["omp"]).
+    var failedSources: Set<String> = []
+
+    func scan() async throws -> ScanResult {
         scans += 1
-        return try scanResults.isEmpty ? [] : scanResults.removeFirst().get()
+        let findings = try scanResults.isEmpty ? [] : scanResults.removeFirst().get()
+        return ScanResult(findings: findings, warnings: failedSources.map { "\($0) failed" }, failedSources: failedSources)
     }
     func agents() async throws -> [AgentStatus] { agentList }
     func timeline(artifactPath: String) async throws -> Timeline { timelineResult }
@@ -147,6 +151,24 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         await relaunched.refresh()
         #expect(relaunched.newIDs == ["b"])
         #expect(await notifier.batches == [["b"]])
+    }
+
+    @Test func failedOmpScanIsNotBaselinedAndWarns() async {
+        let service = service
+        service.failedSources = ["omp"]
+        service.scanResults = [.success([makeFinding("a")])]
+        let store = MonitorStore(preferences: prefs, notifier: notifier, scansOmp: true) { _ in service }
+        await store.refresh()
+        #expect(store.scanWarnings == ["omp failed"])
+        #expect(prefs.baselinedSources == ["standard"])
+
+        // omp recovers and its whole history shows up: that is a baseline, not news.
+        service.failedSources = []
+        service.scanResults = [.success([makeFinding("a"), makeFinding("old-omp", severity: .critical, agent: "omp")])]
+        await store.refresh()
+        #expect(store.scanWarnings.isEmpty)
+        #expect(store.newIDs.isEmpty)
+        #expect(await notifier.batches.isEmpty)
     }
 
     @Test func failureKeepsPreviousFindings() async {

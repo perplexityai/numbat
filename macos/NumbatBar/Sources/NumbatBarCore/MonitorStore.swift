@@ -27,6 +27,8 @@ public final class MonitorStore {
     /// Agents whose hook install/uninstall is in flight.
     public private(set) var hookChangesInFlight: Set<String> = []
     public private(set) var hookError: String?
+    /// Problems from the last scan that did not stop it, such as omp being unreadable.
+    public private(set) var scanWarnings: [String] = []
 
     private var scannedFindings: [Finding] = []
     private var liveFindings: [Finding] = []
@@ -94,11 +96,12 @@ public final class MonitorStore {
             if let list = try? await service.agents() { self?.agents = list }
         }
         do {
-            let scanned = try await service.scan()
-            scannedFindings = scanned
+            let result = try await service.scan()
+            scannedFindings = result.findings
+            scanWarnings = result.warnings
             lastScanAt = now()
             phase = .idle
-            await recordNewFindings(scanned)
+            await recordNewFindings(result.findings, completedSources: scanSources.subtracting(result.failedSources))
         } catch {
             phase = .failed(error.localizedDescription)
         }
@@ -111,12 +114,14 @@ public final class MonitorStore {
         finding.sourceAgent == OmpInstall.sourceAgent ? "omp" : "standard"
     }
 
-    private func recordNewFindings(_ scanned: [Finding]) async {
+    /// `completedSources` excludes sources that failed this scan: baselining a source that was
+    /// not actually read would make its whole history look new once it succeeds.
+    private func recordNewFindings(_ scanned: [Finding], completedSources: Set<String>) async {
         let seen = preferences.seenIDs
         let baselined = preferences.baselinedSources
         let fresh = scanned.filter { !seen.contains($0.id) && baselined.contains(Self.scanSource(of: $0)) }
         preferences.seenIDs = seen.union(scanned.map(\.id))
-        preferences.baselinedSources = baselined.union(scanSources)
+        preferences.baselinedSources = baselined.union(completedSources)
         await announce(fresh)
     }
 
