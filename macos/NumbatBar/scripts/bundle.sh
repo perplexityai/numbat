@@ -20,6 +20,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/NumbatBar" "$app/Contents/MacOS/NumbatBar"
 cp -R "$bin_dir/NumbatBar_NumbatBarCore.bundle" "$app/Contents/Resources/"
 
+rm -rf "$out/AppIcon.iconset"
+swift "$here/tools/make-icon.swift" "$out/AppIcon.iconset"
+iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$out/AppIcon.iconset"
+
 if [[ -z "${NUMBATBAR_SKIP_CLI:-}" ]]; then
   for arch in arm64 amd64; do
     (cd "$repo" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -o "$out/numbat-$arch" ./cmd/numbat)
@@ -37,6 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>NumbatBar</string>
   <key>CFBundleDisplayName</key><string>Numbat</string>
   <key>CFBundleExecutable</key><string>NumbatBar</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
