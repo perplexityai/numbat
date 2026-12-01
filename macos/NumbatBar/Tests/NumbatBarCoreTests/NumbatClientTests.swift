@@ -16,6 +16,7 @@ import Testing
         let script = """
         #!/bin/sh
         echo "${PI_CODING_AGENT_DIR:+[pi-dir=$PI_CODING_AGENT_DIR] }$@" >> '\(argvLog.path)'
+        echo "$0" >> '\(dir.path)/exe'
         if [ -n "$PI_CODING_AGENT_DIR" ]; then
           case "$1" in
             scan) echo '{"record_type":"finding","finding_id":"f2","rule_id":"r","severity":"medium","source_agent":"pi"}'
@@ -60,25 +61,39 @@ import Testing
         return row
     }
 
+    /// Temp home so hook installs never touch the real ~/.numbat/bin.
+    var home: String { dir.appendingPathComponent("home").path }
+
+    func executables() throws -> [String] {
+        try String(contentsOf: dir.appendingPathComponent("exe"), encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
     @Test func hookInstallWritesFindingsToTheLiveRecordFile() async throws {
-        let client = NumbatClient(binaryPath: stub, homeDirectory: "/h")
+        let client = NumbatClient(binaryPath: stub, homeDirectory: home)
         try await client.installHooks(agent("claude"))
         try await client.uninstallHooks(agent("claude"))
         #expect(try argv() == [
-            "hook install --agent claude --emit findings --output file --output-file /h/.numbat/records.ndjson",
+            "hook install --agent claude --emit findings --output file --output-file \(home)/.numbat/records.ndjson",
             "hook uninstall --agent claude",
         ])
     }
 
+    @Test func hooksRunFromTheStableCopySoTheyOutliveTheApp() async throws {
+        try await NumbatClient(binaryPath: stub, homeDirectory: home).installHooks(agent("claude"))
+        let stable = StableCLI.path(homeDirectory: home)
+        #expect(try executables() == [stable])
+        #expect(FileManager.default.contentsEqual(atPath: stable, andPath: stub))
+    }
+
     @Test func hookInstallFailureCarriesStderr() async {
         await #expect(throws: ProcessRunnerError.nonZeroExit(code: 2, stderr: #"unknown agent "broken""#)) {
-            try await NumbatClient(binaryPath: stub).installHooks(agent("broken"))
+            try await NumbatClient(binaryPath: stub, homeDirectory: home).installHooks(agent("broken"))
         }
     }
 
     @Test func agentWithoutHookHintIsRejected() async {
         await #expect(throws: NumbatClientError.agentNotHookable("Mystery")) {
-            try await NumbatClient(binaryPath: stub).installHooks(AgentStatus(agent: "Mystery"))
+            try await NumbatClient(binaryPath: stub, homeDirectory: home).installHooks(AgentStatus(agent: "Mystery"))
         }
     }
 
@@ -101,9 +116,9 @@ import Testing
     }
 
     @Test func ompHooksUseOmpDirAndSeparateRecordFile() async throws {
-        let client = NumbatClient(binaryPath: stub, omp: omp, homeDirectory: "/h")
+        let client = NumbatClient(binaryPath: stub, omp: omp, homeDirectory: home)
         try await client.installHooks(agent("pi", environment: omp.environment))
-        #expect(try argv() == ["[pi-dir=/h/.omp/agent] hook install --agent pi --emit findings --output file --output-file /h/.numbat/omp-records.ndjson"])
+        #expect(try argv() == ["[pi-dir=/h/.omp/agent] hook install --agent pi --emit findings --output file --output-file \(home)/.numbat/omp-records.ndjson"])
     }
 
     @Test func ompTimelineGetsOmpEnvironmentOnlyForOmpPaths() async throws {

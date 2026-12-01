@@ -71,9 +71,17 @@ public struct NumbatClient: NumbatService {
         self.homeDirectory = homeDirectory
     }
 
-    private func run(_ arguments: [String], environment: [String: String] = [:]) async throws -> ProcessResult {
+    private func run(_ arguments: [String], environment: [String: String] = [:], executable: String? = nil) async throws -> ProcessResult {
+        guard let binary = executable ?? binaryPath else { throw NumbatClientError.binaryNotFound }
+        return try await ProcessRunner.runChecked(binary, arguments, environment: environment)
+    }
+
+    /// Refreshes the stable CLI copy and returns it; hooks run whatever path installed them.
+    private func hookBinary() throws -> String {
         guard let binaryPath else { throw NumbatClientError.binaryNotFound }
-        return try await ProcessRunner.runChecked(binaryPath, arguments, environment: environment)
+        let stable = StableCLI.path(homeDirectory: homeDirectory)
+        try StableCLI.sync(from: binaryPath, to: stable)
+        return stable
     }
 
     /// Scans numbat's default agent locations and, when present, omp's session store, concurrently.
@@ -163,13 +171,14 @@ public struct NumbatClient: NumbatService {
         let output = agent.environment.isEmpty ? LiveRecordFiles.standard(homeDirectory: homeDirectory) : LiveRecordFiles.omp(homeDirectory: homeDirectory)
         _ = try await run(
             ["hook", "install", "--agent", name, "--emit", "findings", "--output", "file", "--output-file", output],
-            environment: agent.environment
+            environment: agent.environment,
+            executable: try hookBinary()
         )
     }
 
     public func uninstallHooks(_ agent: AgentStatus) async throws {
         guard let name = agent.cliName else { throw NumbatClientError.agentNotHookable(agent.agent) }
-        _ = try await run(["hook", "uninstall", "--agent", name], environment: agent.environment)
+        _ = try await run(["hook", "uninstall", "--agent", name], environment: agent.environment, executable: try hookBinary())
     }
 
     public func version() async throws -> String {
