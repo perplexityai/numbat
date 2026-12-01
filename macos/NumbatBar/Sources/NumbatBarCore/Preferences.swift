@@ -1,0 +1,60 @@
+import Foundation
+
+/// User settings and per-finding triage state, persisted in UserDefaults.
+public final class Preferences: @unchecked Sendable {
+    private let defaults: UserDefaults
+
+    private enum Key {
+        static let binaryPath = "binaryPath"
+        static let scanIntervalMinutes = "scanIntervalMinutes"
+        static let notifyThreshold = "notifyThreshold"
+        static let acknowledged = "acknowledgedFindingIDs"
+        static let seen = "seenFindingIDs"
+        static let hasCompletedFirstScan = "hasCompletedFirstScan"
+    }
+
+    public static let scanIntervalChoices = [5, 15, 30, 60]
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// Explicit numbat binary path; empty means auto-detect.
+    public var binaryPath: String {
+        get { defaults.string(forKey: Key.binaryPath) ?? "" }
+        set { defaults.set(newValue, forKey: Key.binaryPath) }
+    }
+
+    public var scanIntervalMinutes: Int {
+        get {
+            let value = defaults.integer(forKey: Key.scanIntervalMinutes)
+            return value > 0 ? value : 15
+        }
+        set { defaults.set(max(1, newValue), forKey: Key.scanIntervalMinutes) }
+    }
+
+    /// Minimum severity that triggers a notification; nil disables notifications.
+    public var notifyThreshold: Severity? {
+        get {
+            guard let raw = defaults.string(forKey: Key.notifyThreshold) else { return .medium }
+            return Severity(rawValue: raw)
+        }
+        set { defaults.set(newValue?.rawValue ?? "off", forKey: Key.notifyThreshold) }
+    }
+
+    public var acknowledgedIDs: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.acknowledged) ?? []) }
+        set { defaults.set(newValue.sorted(), forKey: Key.acknowledged) }
+    }
+
+    /// Finding IDs already shown to the user, used to tell new findings from old ones across launches.
+    public var seenIDs: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.seen) ?? []) }
+        set { defaults.set(newValue.sorted(), forKey: Key.seen) }
+    }
+
+    public var hasCompletedFirstScan: Bool {
+        get { defaults.bool(forKey: Key.hasCompletedFirstScan) }
+        set { defaults.set(newValue, forKey: Key.hasCompletedFirstScan) }
+    }
+}
