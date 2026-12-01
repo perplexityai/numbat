@@ -3,8 +3,9 @@
 A macOS menu bar app for numbat. It shows what your AI coding agents did that deserves a second look, without opening a terminal.
 
 - The menu bar icon is a plain checkmark shield when nothing needs attention. It turns into a tinted shield with a count when unreviewed findings of medium severity or higher exist.
-- The popover lists findings grouped by rule. Selecting one shows why the rule fired, the command involved, and the surrounding session reconstructed with `numbat timeline`.
-- Notifications fire for new findings at or above a chosen severity. The first scan of each source is a silent baseline, so existing history never causes an alert burst.
+- The popover lists findings grouped by rule and can be filtered by severity or agent. Selecting one shows why the rule fired, the command involved, and the surrounding session reconstructed with `numbat timeline`. The pop-out button moves a finding into its own window, which stays open while you investigate.
+- **Mark Reviewed** clears a single finding. **Mute rule** hides every finding from a rule you accept, such as your own permission-mode choices. Muted rules can be restored from the ⋯ menu.
+- Notifications fire for new findings at or above a chosen severity, and clicking one opens that finding. The first scan of each source is a silent baseline, so existing history never causes an alert burst.
 - **Live monitoring** shows which agents have numbat hooks. Turning a hook on or off asks for confirmation first, because it edits that agent's configuration.
 
 ## Running it
@@ -23,10 +24,14 @@ The bundle includes a numbat CLI built from this checkout. To use an installed n
 - Scans omp sessions next to the default agent locations and labels the results `omp`.
 - Rescans only session files that changed since the last scan. The per-file cache lives in `~/Library/Application Support/NumbatBar/`. omp histories run to gigabytes: a full scan takes minutes, while an incremental one takes about a second.
 - Lists omp as its own row under Live monitoring. Turning it on installs numbat's Pi extension into `~/.omp/agent/extensions/`. Its records go to `~/.numbat/omp-records.ndjson`, which keeps them separate from real Pi activity.
+- **Resume in omp** opens the flagged session (`omp --resume <session>`) in its project directory. It uses Ghostty when installed, otherwise Terminal; change this in Settings › omp.
+- If the omp scan fails, the other agents' findings and the last good omp results stay visible, and a warning says what went wrong.
 
 ## Live records
 
 Hooks installed from the app write finding records to `~/.numbat/records.ndjson`, or to `omp-records.ndjson` for omp. The app tails both files every few seconds, so live findings appear and notify without waiting for the next scan.
+
+Hooks record the absolute path of the numbat binary that installed them, and they fail open. If that path pointed inside NumbatBar.app, moving or deleting the app would quietly switch monitoring off. The app therefore installs hooks from a copy at `~/.numbat/bin/numbat` and refreshes that copy from its bundled CLI at every launch.
 
 ## Development
 
