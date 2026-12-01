@@ -59,4 +59,19 @@ public struct AgentStatus: Codable, Hashable, Identifiable, Sendable {
     public static func decodeList(_ data: Data) throws -> [AgentStatus] {
         try JSONDecoder().decode([AgentStatus].self, from: data)
     }
+
+    /// Orders agents the user actually uses first: wired ones, then by finding count, then those
+    /// with saved transcripts. Ties keep numbat's order.
+    public static func rankedByActivity(_ agents: [AgentStatus], findings: [Finding]) -> [AgentStatus] {
+        var counts: [String: Int] = [:]
+        for finding in findings { counts[DisplayNames.agent(finding.sourceAgent), default: 0] += 1 }
+        func key(_ agent: AgentStatus) -> (Int, Int, Int) {
+            let hasTranscripts = agent.atRest?.hasPrefix("found") == true
+            return (agent.liveState == .wired ? 1 : 0, counts[agent.agent] ?? 0, hasTranscripts ? 1 : 0)
+        }
+        return agents.enumerated().sorted { lhs, rhs in
+            let l = key(lhs.element), r = key(rhs.element)
+            return l != r ? l > r : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
 }

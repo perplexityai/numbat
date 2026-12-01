@@ -16,7 +16,7 @@ public struct CoverageView: View {
     }
 
     private var liveCapable: [AgentStatus] {
-        store.agents.filter { $0.detected && $0.liveState != .unsupported }
+        AgentStatus.rankedByActivity(store.agents.filter { $0.detected && $0.liveState != .unsupported }, findings: store.findings)
     }
 
     public var body: some View {

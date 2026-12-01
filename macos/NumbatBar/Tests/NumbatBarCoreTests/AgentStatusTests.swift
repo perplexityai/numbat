@@ -27,4 +27,17 @@ import Testing
     @Test func hintWithoutAgentFlagHasNoCLIName() {
         #expect(AgentStatus(agent: "x", setupHint: "n/a").cliName == nil)
     }
+
+    @Test func rankingPutsWiredThenBusiestAgentsFirst() {
+        let agents = [
+            AgentStatus(agent: "Claude Code", atRest: "found transcripts"),
+            AgentStatus(agent: "Cursor", atRest: "none found"),
+            AgentStatus(agent: "Codex", wired: "yes"),
+            AgentStatus(agent: "Gemini CLI", atRest: "found transcripts"),
+            AgentStatus(agent: "omp"),
+        ]
+        let findings = [makeFinding("1", agent: "omp"), makeFinding("2", agent: "omp"), makeFinding("3", agent: "claude-code")]
+        let ranked = AgentStatus.rankedByActivity(agents, findings: findings).map(\.agent)
+        #expect(ranked == ["Codex", "omp", "Claude Code", "Gemini CLI", "Cursor"])
+    }
 }
