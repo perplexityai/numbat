@@ -1,0 +1,50 @@
+# NumbatBar
+
+A macOS menu bar app for numbat. It shows what your AI coding agents did that deserves a second look, without opening a terminal.
+
+- The menu bar icon is a plain checkmark shield when nothing needs attention. It turns into a tinted shield with a count when unreviewed findings of medium severity or higher exist.
+- The popover lists findings grouped by rule. Selecting one shows why the rule fired, the command involved, and the surrounding session reconstructed with `numbat timeline`.
+- Notifications fire for new findings at or above a chosen severity. The first scan of each source is a silent baseline, so existing history never causes an alert burst.
+- **Live monitoring** shows which agents have numbat hooks. Turning a hook on or off asks for confirmation first, because it edits that agent's configuration.
+
+## Running it
+
+```sh
+macos/NumbatBar/scripts/bundle.sh      # builds macos/NumbatBar/build/NumbatBar.app
+open macos/NumbatBar/build/NumbatBar.app
+```
+
+The bundle includes a numbat CLI built from this checkout. To use an installed numbat instead, set `NUMBATBAR_SKIP_CLI=1` when bundling, or choose a binary in Settings. Requires macOS 14 or later.
+
+## omp
+
+[omp](https://github.com/can1357/oh-my-pi) is a Pi fork that keeps its data in `~/.omp/agent`. numbat's Pi support reads that directory when `PI_CODING_AGENT_DIR` points at it. NumbatBar detects omp and does the following:
+
+- Scans omp sessions next to the default agent locations and labels the results `omp`.
+- Rescans only session files that changed since the last scan. The per-file cache lives in `~/Library/Application Support/NumbatBar/`. omp histories run to gigabytes: a full scan takes minutes, while an incremental one takes about a second.
+- Lists omp as its own row under Live monitoring. Turning it on installs numbat's Pi extension into `~/.omp/agent/extensions/`. Its records go to `~/.numbat/omp-records.ndjson`, which keeps them separate from real Pi activity.
+
+## Live records
+
+Hooks installed from the app write finding records to `~/.numbat/records.ndjson`, or to `omp-records.ndjson` for omp. The app tails both files every few seconds, so live findings appear and notify without waiting for the next scan.
+
+## Development
+
+```sh
+cd macos/NumbatBar
+swift test                                  # NumbatBarCore tests
+swift run NumbatBarSnapshots build/snapshots # every UI state, light and dark, as PNG
+```
+
+| Target | Contents |
+|---|---|
+| `NumbatBarCore` | Records, CLI client, scan cache, live record tailing, the store |
+| `NumbatBarUI` | SwiftUI views |
+| `NumbatBar` | App entry point |
+| `NumbatBarSnapshots` | Renders the views from fixtures, for visual review without the menu bar |
+
+`Sources/NumbatBarCore/Resources/rule-catalog.json` is generated from the rule YAML. Regenerate it after changing rules. `go test ./...` fails while it is stale.
+
+```sh
+go run ./macos/NumbatBar/tools/rulecatalog > macos/NumbatBar/Sources/NumbatBarCore/Resources/rule-catalog.json
+```
