@@ -28,6 +28,12 @@ public struct FindingSummary: Equatable, Sendable {
 
     public func count(_ severity: Severity) -> Int { counts[severity] ?? 0 }
 
+    /// Findings at or above `threshold`; the menu bar badge shows this so low-signal
+    /// findings never inflate the number that asks for attention.
+    public func count(atLeast threshold: Severity) -> Int {
+        counts.reduce(0) { $0 + ($1.key >= threshold ? $1.value : 0) }
+    }
+
     /// Groups findings by rule, most severe first, then most recent first.
     public static func groups(_ findings: [Finding]) -> [RuleGroup] {
         Dictionary(grouping: findings, by: \.ruleID).map { ruleID, items in

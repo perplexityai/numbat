@@ -13,6 +13,8 @@ func makeFinding(_ id: String, rule: String = "r.x", severity: Severity = .low, 
         #expect(summary.count(.low) == 2)
         #expect(summary.count(.critical) == 0)
         #expect(summary.highest == .high)
+        #expect(summary.count(atLeast: .medium) == 1)
+        #expect(summary.count(atLeast: .low) == 3)
     }
 
     @Test func emptySummaryHasNoHighest() {
