@@ -9,6 +9,8 @@ public struct AgentStatus: Codable, Hashable, Identifiable, Sendable {
     public var hook: String?
     public var wired: String?
     public var setupHint: String?
+    /// Extra environment for numbat commands acting on this agent (omp reuses Pi with PI_CODING_AGENT_DIR).
+    public var environment: [String: String] = [:]
 
     public var id: String { agent }
 
