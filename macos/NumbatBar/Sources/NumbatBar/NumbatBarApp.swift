@@ -28,6 +28,10 @@ final class AppModel {
             self.findingWindow.show(finding, store: self.store)
         }
         store.startScheduling()
+        // Hooks installed by NumbatBar run ~/.numbat/bin/numbat; keep it current with this app's CLI.
+        if FileManager.default.fileExists(atPath: StableCLI.path()), let bundled = locator.bundledPath {
+            _ = try? StableCLI.sync(from: bundled, to: StableCLI.path())
+        }
     }
 
     func resolvedBinaryPath() -> String? {
