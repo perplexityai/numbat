@@ -171,6 +171,8 @@ public struct PopoverView: View {
                         }
                     }
                 }
+                Divider()
+                Text("NumbatBar \(AppVersion.display)")
             } label: {
                 Image(systemName: "ellipsis.circle")
             }

@@ -82,6 +82,13 @@ public struct SettingsView: View {
                 }
                 .onChange(of: terminal) { _, value in store.preferences.resumeTerminal = value }
             }
+
+            Section {
+                LabeledContent("NumbatBar", value: AppVersion.display)
+                    .textSelection(.enabled)
+                LabeledContent("Location", value: abbreviateHome(Bundle.main.bundlePath))
+                    .textSelection(.enabled)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440)
