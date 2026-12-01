@@ -170,6 +170,23 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         #expect(store.summary.highest == .high)
     }
 
+    @Test func mutedRuleHidesAndSilencesFutureFindings() async {
+        service.scanResults = [
+            .success([makeFinding("a", rule: "tamper.guardrails_off"), makeFinding("b", rule: "secrets.x", severity: .high)]),
+            .success([makeFinding("a", rule: "tamper.guardrails_off"), makeFinding("b", rule: "secrets.x", severity: .high),
+                      makeFinding("c", rule: "tamper.guardrails_off", severity: .critical)]),
+        ]
+        let store = makeStore()
+        await store.refresh()
+        store.mute(rule: "tamper.guardrails_off")
+        #expect(store.activeFindings.map(\.id) == ["b"])
+        await store.refresh()
+        #expect(await notifier.batches.isEmpty)
+        #expect(makeStore().mutedRuleIDs == ["tamper.guardrails_off"])
+        store.unmute(rule: "tamper.guardrails_off")
+        #expect(Set(store.activeFindings.map(\.id)) == ["a", "b", "c"])
+    }
+
     @Test func acknowledgedFindingsAreNotNotified() async {
         service.scanResults = [.success([]), .success([makeFinding("a", severity: .critical)])]
         let store = makeStore()

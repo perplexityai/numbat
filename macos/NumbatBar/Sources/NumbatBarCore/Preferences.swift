@@ -11,6 +11,7 @@ public final class Preferences: @unchecked Sendable {
         static let acknowledged = "acknowledgedFindingIDs"
         static let seen = "seenFindingIDs"
         static let baselinedSources = "baselinedScanSources"
+        static let mutedRules = "mutedRuleIDs"
     }
 
     public static let scanIntervalChoices = [5, 15, 30, 60]
@@ -51,6 +52,12 @@ public final class Preferences: @unchecked Sendable {
     public var seenIDs: Set<String> {
         get { Set(defaults.stringArray(forKey: Key.seen) ?? []) }
         set { defaults.set(newValue.sorted(), forKey: Key.seen) }
+    }
+
+    /// Rules whose findings are hidden and never notified, for detections the user accepts.
+    public var mutedRuleIDs: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.mutedRules) ?? []) }
+        set { defaults.set(newValue.sorted(), forKey: Key.mutedRules) }
     }
 
     /// Scan sources (`standard`, `omp`) whose existing history has been recorded as already seen.

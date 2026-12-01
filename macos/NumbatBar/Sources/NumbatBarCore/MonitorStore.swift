@@ -20,6 +20,7 @@ public final class MonitorStore {
     public private(set) var agents: [AgentStatus] = []
     public private(set) var lastScanAt: Date?
     public private(set) var acknowledgedIDs: Set<String>
+    public private(set) var mutedRuleIDs: Set<String>
     /// Findings that arrived since launch and are not yet reviewed; highlighted in the list.
     public private(set) var newIDs: Set<String> = []
     /// Agents whose hook install/uninstall is in flight.
@@ -55,6 +56,7 @@ public final class MonitorStore {
         self.now = now
         self.makeService = makeService
         self.acknowledgedIDs = preferences.acknowledgedIDs
+        self.mutedRuleIDs = preferences.mutedRuleIDs
     }
 
     // MARK: Derived state
@@ -65,7 +67,10 @@ public final class MonitorStore {
         return scannedFindings + liveFindings.filter { !scannedIDs.contains($0.id) }
     }
 
-    public var activeFindings: [Finding] { findings.filter { !acknowledgedIDs.contains($0.id) } }
+    /// Findings that still need a decision: neither reviewed nor from a muted rule.
+    public var activeFindings: [Finding] {
+        findings.filter { !acknowledgedIDs.contains($0.id) && !mutedRuleIDs.contains($0.ruleID) }
+    }
     public var summary: FindingSummary { FindingSummary(findings: activeFindings) }
     public var isScanning: Bool { phase == .scanning }
 
@@ -114,7 +119,7 @@ public final class MonitorStore {
     }
 
     private func announce(_ fresh: [Finding]) async {
-        let unreviewed = fresh.filter { !acknowledgedIDs.contains($0.id) }
+        let unreviewed = fresh.filter { !acknowledgedIDs.contains($0.id) && !mutedRuleIDs.contains($0.ruleID) }
         newIDs.formUnion(unreviewed.map(\.id))
         guard let threshold = preferences.notifyThreshold, let notifier else { return }
         let alerts = unreviewed.filter { $0.severity >= threshold }
@@ -186,6 +191,17 @@ public final class MonitorStore {
 
     public func isAcknowledged(_ finding: Finding) -> Bool {
         acknowledgedIDs.contains(finding.id)
+    }
+
+    public func mute(rule ruleID: String) {
+        mutedRuleIDs.insert(ruleID)
+        newIDs.subtract(findings.filter { $0.ruleID == ruleID }.map(\.id))
+        preferences.mutedRuleIDs = mutedRuleIDs
+    }
+
+    public func unmute(rule ruleID: String) {
+        mutedRuleIDs.remove(ruleID)
+        preferences.mutedRuleIDs = mutedRuleIDs
     }
 
     // MARK: Live hooks
