@@ -9,10 +9,12 @@ final class FixtureService: NumbatService, @unchecked Sendable {
     var timelineError: Error?
     var scanDelay: Duration?
 
-    func scan() async throws -> [Finding] {
+    var warnings: [String] = []
+
+    func scan() async throws -> ScanResult {
         if let scanDelay { try await Task.sleep(for: scanDelay) }
         if let scanError { throw scanError }
-        return findings
+        return ScanResult(findings: findings, warnings: warnings, failedSources: warnings.isEmpty ? [] : ["omp"])
     }
     func agents() async throws -> [AgentStatus] { agentRows }
     func timeline(artifactPath: String) async throws -> Timeline {

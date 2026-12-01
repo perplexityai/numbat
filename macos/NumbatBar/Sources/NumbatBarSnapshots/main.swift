@@ -65,6 +65,10 @@ nonisolated(unsafe) let scenarios: [Scenario] = [
         service.scanError = FixtureError()
         await store.refresh()
     }, view: popover()),
+    Scenario("08b-omp-scan-warning", setup: { service, store in
+        service.warnings = ["omp sessions could not be scanned: numbat exited with status 1: corrupt session file"]
+        await scanned()(service, store)
+    }, view: popover()),
     Scenario("09-coverage-expanded", setup: scanned(), view: popover(coverage: true)),
     Scenario("10-coverage-confirm-install", setup: scanned(), view: { AnyView(CoverageView(store: $0, isExpanded: true, pendingInstall: "Claude Code").padding(14).frame(width: 380)) }),
     Scenario("11-all-reviewed", setup: { service, store in
