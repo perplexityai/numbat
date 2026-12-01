@@ -69,6 +69,14 @@ public struct PopoverView: View {
             if let error = store.errorMessage {
                 ErrorBanner(message: error) { openSettingsWindow() }
             }
+            ForEach(store.scanWarnings, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .help(warning)
+            }
             if !store.activeFindings.isEmpty || filter != nil {
                 SeverityFilterBar(summary: FindingSummary(findings: agentScoped(store.activeFindings)), selection: $filter)
                 agentMenu
