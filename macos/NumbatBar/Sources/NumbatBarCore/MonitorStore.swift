@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 /// Delivers user-visible alerts for newly detected findings.
 public protocol FindingNotifier: Sendable {
@@ -85,6 +86,7 @@ public final class MonitorStore {
     /// so historical activity does not produce a burst of alerts on first launch.
     public func refresh() async {
         guard phase != .scanning else { return }
+        Self.log.info("refresh started")
         phase = .scanning
         let service = makeService(preferences)
         // Agent coverage is quick; publish it without waiting for the (possibly minutes-long) scan.
@@ -145,11 +147,17 @@ public final class MonitorStore {
 
     /// Scans now and then every `preferences.scanIntervalMinutes`, and polls live hook records
     /// every few seconds. Calling again restarts the schedule.
+    static let log = Logger(subsystem: "ai.perplexity.numbat.bar", category: "store")
+
     public func startScheduling(livePollInterval: Duration = .seconds(3)) {
         stopScheduling()
+        Self.log.info("scheduling scans every \(self.preferences.scanIntervalMinutes) min")
         scheduler = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self else {
+                    Self.log.info("scheduler stopped: store released")
+                    return
+                }
                 await self.refresh()
                 let minutes = self.preferences.scanIntervalMinutes
                 try? await Task.sleep(for: .seconds(minutes * 60))
