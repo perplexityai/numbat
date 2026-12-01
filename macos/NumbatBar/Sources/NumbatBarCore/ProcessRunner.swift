@@ -28,10 +28,14 @@ public enum ProcessRunnerError: Error, LocalizedError, Equatable {
 /// stderr (numbat writes diagnostics there) can never fill its pipe and deadlock the child.
 /// Cancelling the calling task terminates the child.
 public enum ProcessRunner {
-    public static func run(_ executable: String, _ arguments: [String]) async throws -> ProcessResult {
+    /// `environment` entries are added to (and override) the inherited environment.
+    public static func run(_ executable: String, _ arguments: [String], environment: [String: String] = [:]) async throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        }
         let out = Pipe()
         let err = Pipe()
         process.standardOutput = out
@@ -73,8 +77,8 @@ public enum ProcessRunner {
     }
 
     /// Like `run`, but throws when the process exits non-zero.
-    public static func runChecked(_ executable: String, _ arguments: [String]) async throws -> ProcessResult {
-        let result = try await run(executable, arguments)
+    public static func runChecked(_ executable: String, _ arguments: [String], environment: [String: String] = [:]) async throws -> ProcessResult {
+        let result = try await run(executable, arguments, environment: environment)
         guard result.exitCode == 0 else {
             throw ProcessRunnerError.nonZeroExit(code: result.exitCode, stderr: result.stderrText)
         }
