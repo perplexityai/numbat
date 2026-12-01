@@ -1,9 +1,20 @@
+import AppKit
 import Foundation
 import NumbatBarCore
+import os
 import UserNotifications
 
 /// Posts one banner per scan, summarizing every new finding that crossed the threshold.
 public final class UserNotifier: FindingNotifier, @unchecked Sendable {
+    public enum Status: Equatable, Sendable {
+        case allowed
+        case notAsked
+        case denied
+        case unavailable
+    }
+
+    private let log = Logger(subsystem: "ai.perplexity.numbat.bar", category: "notifications")
+
     public init() {}
 
     private var center: UNUserNotificationCenter? {
@@ -12,7 +23,28 @@ public final class UserNotifier: FindingNotifier, @unchecked Sendable {
     }
 
     public func requestAuthorization() {
-        center?.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        center?.requestAuthorization(options: [.alert, .sound]) { [log] granted, error in
+            if let error { log.error("notification authorization failed: \(error.localizedDescription, privacy: .public)") }
+            else if !granted { log.notice("notifications not granted") }
+        }
+    }
+
+    public func status() async -> Status {
+        guard let center else { return .unavailable }
+        switch await center.notificationSettings().authorizationStatus {
+        case .authorized, .provisional, .ephemeral: return .allowed
+        case .notDetermined: return .notAsked
+        default: return .denied
+        }
+    }
+
+    /// Opens this app's page in System Settings › Notifications.
+    @MainActor
+    public func openSystemSettings() {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func notify(_ findings: [Finding]) async {

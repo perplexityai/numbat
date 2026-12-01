@@ -4,27 +4,33 @@ import SwiftUI
 
 public struct PopoverView: View {
     let store: MonitorStore
+    private let notifier: UserNotifier?
     private let expandedGroups: Set<String>
     private let coverageExpanded: Bool
 
     @State private var selected: Finding?
     @State private var filter: Severity?
     @State private var showReviewed = false
+    @State private var notificationStatus: UserNotifier.Status?
     @Environment(\.openSettings) private var openSettings
 
     /// The optional arguments seed view state so every screen can be rendered directly (see NumbatBarSnapshots).
     public init(
         store: MonitorStore,
+        notifier: UserNotifier? = nil,
         selected: Finding? = nil,
         filter: Severity? = nil,
         expandedGroups: Set<String> = [],
-        coverageExpanded: Bool = false
+        coverageExpanded: Bool = false,
+        notificationStatus: UserNotifier.Status? = nil
     ) {
         self.store = store
+        self.notifier = notifier
         self.expandedGroups = expandedGroups
         self.coverageExpanded = coverageExpanded
         _selected = State(initialValue: selected)
         _filter = State(initialValue: filter)
+        _notificationStatus = State(initialValue: notificationStatus)
     }
 
     public var body: some View {
@@ -43,6 +49,9 @@ public struct PopoverView: View {
         // MenuBarExtra windows do not re-anchor when they resize, so the popover keeps one size;
         // the findings list absorbs the space other sections take.
         .frame(width: 380, height: 540)
+        .task {
+            if let notifier { notificationStatus = await notifier.status() }
+        }
     }
 
     private var overview: some View {
@@ -51,13 +60,23 @@ public struct PopoverView: View {
             if let error = store.errorMessage {
                 ErrorBanner(message: error) { openSettingsWindow() }
             }
-            if !store.findings.isEmpty {
+            if !store.activeFindings.isEmpty || filter != nil {
                 SeverityFilterBar(summary: store.summary, selection: $filter)
             }
             content
             Divider()
             CoverageView(store: store, isExpanded: coverageExpanded)
             Divider()
+            if store.preferences.notifyThreshold != nil, notificationStatus == .denied {
+                Button {
+                    notifier?.openSystemSettings()
+                } label: {
+                    Label("Alerts are blocked by macOS. Allow in System Settings", systemImage: "bell.slash")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+            }
             footer
         }
     }

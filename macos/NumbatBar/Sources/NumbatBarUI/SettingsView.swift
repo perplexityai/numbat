@@ -19,6 +19,7 @@ public struct SettingsView: View {
     @State private var launchAtLogin = false
     @State private var detectedPath: String?
     @State private var version: String?
+    @State private var notificationStatus: UserNotifier.Status?
 
     public var body: some View {
         Form {
@@ -58,6 +59,16 @@ public struct SettingsView: View {
                     store.preferences.notifyThreshold = value
                     if value != nil { notifier.requestAuthorization() }
                 }
+                if threshold != nil, notificationStatus == .denied {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("macOS is blocking Numbat's notifications", systemImage: "bell.slash")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Open System Settings") { notifier.openSystemSettings() }
+                            .controlSize(.small)
+                    }
+                }
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
             }
@@ -66,6 +77,10 @@ public struct SettingsView: View {
         .frame(width: 440)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear(perform: load)
+        .task { notificationStatus = await notifier.status() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { notificationStatus = await notifier.status() }
+        }
     }
 
     private var statusText: String {
