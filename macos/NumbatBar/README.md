@@ -11,11 +11,10 @@ A macOS menu bar app for numbat. It shows what your AI coding agents did that de
 ## Running it
 
 ```sh
-macos/NumbatBar/scripts/bundle.sh      # builds macos/NumbatBar/build/NumbatBar.app
-open macos/NumbatBar/build/NumbatBar.app
+macos/NumbatBar/scripts/bundle.sh --install   # builds, installs to /Applications, launches
 ```
 
-The bundle includes a numbat CLI built from this checkout. To use an installed numbat instead, set `NUMBATBAR_SKIP_CLI=1` when bundling, or choose a binary in Settings. Requires macOS 14 or later.
+The bundle includes a numbat CLI built from this checkout. To use an installed numbat instead, set `NUMBATBAR_SKIP_CLI=1` when bundling, or choose a binary in Settings. Without `--install` the app is left in `macos/NumbatBar/build/`. The version, build number (commit count) and commit appear in Settings and the ⋯ menu. Requires macOS 14 or later.
 
 ## omp
 
