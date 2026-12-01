@@ -78,10 +78,24 @@ struct FindingDetailView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            Text(finding.ruleID)
-                .font(.caption.monospaced())
-                .foregroundStyle(.tertiary)
-                .textSelection(.enabled)
+            HStack(spacing: 6) {
+                Text(finding.ruleID)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+                Spacer()
+                if store.mutedRuleIDs.contains(finding.ruleID) {
+                    Button("Unmute rule") { store.unmute(rule: finding.ruleID) }
+                } else {
+                    Button("Mute rule") {
+                        store.mute(rule: finding.ruleID)
+                        onBack()
+                    }
+                    .help("Hide every finding from this rule and stop alerting on it")
+                }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
         }
     }
 
@@ -141,10 +155,20 @@ struct FindingDetailView: View {
 
     private var footer: some View {
         HStack {
+            if let command = resumeCommand {
+                Button {
+                    if let url = try? ResumeCommand.writeCommandFile(command) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("Resume in omp", systemImage: "terminal")
+                }
+                .help(command)
+            }
             if store.isAcknowledged(finding) {
+                Spacer()
                 Label("Reviewed", systemImage: "checkmark.circle")
                     .foregroundStyle(.secondary)
-                Spacer()
                 Button("Reopen") { store.unacknowledge([finding.id]) }
             } else {
                 Spacer()
@@ -155,6 +179,12 @@ struct FindingDetailView: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
+    }
+
+    private var resumeCommand: String? {
+        var project: String?
+        if case .loaded(let session) = timeline { project = session.projectPath }
+        return ResumeCommand.omp(for: finding, projectPath: project)
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
