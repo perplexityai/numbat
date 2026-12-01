@@ -55,3 +55,13 @@ swift run NumbatBarSnapshots build/snapshots # every UI state, light and dark, a
 ```sh
 go run ./macos/NumbatBar/tools/rulecatalog > macos/NumbatBar/Sources/NumbatBarCore/Resources/rule-catalog.json
 ```
+
+## Screenshots
+
+Rendered by `NumbatBarSnapshots` from fixture data.
+
+| Findings | Detail with session context |
+|---|---|
+| <img src="docs/03-findings-dark.png" width="320"> | <img src="docs/06-detail-omp-timeline-dark.png" width="320"> |
+| **Grouped findings** | **Hook install confirmation** |
+| <img src="docs/04-group-expanded-light.png" width="320"> | <img src="docs/10-coverage-confirm-install-light.png" width="320"> |
