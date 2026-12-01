@@ -37,6 +37,8 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
     public var contentPreview: String?
     public var tags: [String]
     public var evidence: [EvidenceRef]
+    /// Event IDs the rule matched on; used to locate the finding inside `numbat timeline`.
+    public var citedEventIDs: [String]
 
     public var id: String { findingID }
 
@@ -57,6 +59,7 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         case contentPreview = "observed_content_preview"
         case tags
         case evidence = "evidence_refs"
+        case citedEventIDs = "cited_event_ids"
     }
 
     public init(
@@ -72,7 +75,8 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         detectedAt: Date? = nil,
         contentPreview: String? = nil,
         tags: [String] = [],
-        evidence: [EvidenceRef] = []
+        evidence: [EvidenceRef] = [],
+        citedEventIDs: [String] = []
     ) {
         self.findingID = findingID
         self.ruleID = ruleID
@@ -87,6 +91,7 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         self.contentPreview = contentPreview
         self.tags = tags
         self.evidence = evidence
+        self.citedEventIDs = citedEventIDs
     }
 
     public init(from decoder: Decoder) throws {
@@ -104,5 +109,6 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         contentPreview = try c.decodeIfPresent(String.self, forKey: .contentPreview)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         evidence = try c.decodeIfPresent([EvidenceRef].self, forKey: .evidence) ?? []
+        citedEventIDs = try c.decodeIfPresent([String].self, forKey: .citedEventIDs) ?? []
     }
 }

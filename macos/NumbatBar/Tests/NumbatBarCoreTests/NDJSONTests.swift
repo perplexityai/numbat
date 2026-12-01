@@ -23,6 +23,7 @@ import Testing
         #expect(finding.severity == .low)
         #expect(finding.sourceAgent == "claude-code")
         #expect(finding.evidence.first?.localPath == "/tmp/s.jsonl")
+        #expect(finding.citedEventIDs == ["claude-1"])
         #expect(finding.evidence.first?.line == 4)
         #expect(finding.occurredAt == NDJSON.parseDate("2026-11-27T14:54:41.967Z"))
     }
