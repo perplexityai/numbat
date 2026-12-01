@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Builds NumbatBar.app: the SwiftPM menu bar executable plus a numbat CLI built
+# from this checkout, wrapped in a minimal LSUIElement bundle and ad-hoc signed.
+#
+#   macos/NumbatBar/scripts/bundle.sh            # -> macos/NumbatBar/build/NumbatBar.app
+#   NUMBATBAR_SKIP_CLI=1 macos/NumbatBar/scripts/bundle.sh   # use an installed numbat instead
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+out="$here/build"
+app="$out/NumbatBar.app"
+version="${NUMBATBAR_VERSION:-0.1.0}"
+
+swift build --package-path "$here" -c release --arch arm64 --arch x86_64
+bin_dir="$(swift build --package-path "$here" -c release --arch arm64 --arch x86_64 --show-bin-path)"
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$bin_dir/NumbatBar" "$app/Contents/MacOS/NumbatBar"
+cp -R "$bin_dir/NumbatBar_NumbatBarCore.bundle" "$app/Contents/Resources/"
+
+if [[ -z "${NUMBATBAR_SKIP_CLI:-}" ]]; then
+  for arch in arm64 amd64; do
+    (cd "$repo" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -o "$out/numbat-$arch" ./cmd/numbat)
+  done
+  lipo -create -output "$app/Contents/Resources/numbat" "$out/numbat-arm64" "$out/numbat-amd64"
+  rm -f "$out/numbat-arm64" "$out/numbat-amd64"
+fi
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>ai.perplexity.numbat.bar</string>
+  <key>CFBundleName</key><string>NumbatBar</string>
+  <key>CFBundleDisplayName</key><string>Numbat</string>
+  <key>CFBundleExecutable</key><string>NumbatBar</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Apache-2.0</string>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign - "$app"
+echo "$app"
