@@ -12,6 +12,7 @@ public final class Preferences: @unchecked Sendable {
         static let seen = "seenFindingIDs"
         static let baselinedSources = "baselinedScanSources"
         static let mutedRules = "mutedRuleIDs"
+        static let resumeTerminal = "resumeTerminal"
     }
 
     public static let scanIntervalChoices = [5, 15, 30, 60]
@@ -58,6 +59,12 @@ public final class Preferences: @unchecked Sendable {
     public var mutedRuleIDs: Set<String> {
         get { Set(defaults.stringArray(forKey: Key.mutedRules) ?? []) }
         set { defaults.set(newValue.sorted(), forKey: Key.mutedRules) }
+    }
+
+    /// Terminal for "Resume in omp"; nil picks the first installed (Ghostty before Terminal).
+    public var resumeTerminal: TerminalApp? {
+        get { defaults.string(forKey: Key.resumeTerminal).flatMap(TerminalApp.init(rawValue:)) }
+        set { defaults.set(newValue?.rawValue, forKey: Key.resumeTerminal) }
     }
 
     /// Scan sources (`standard`, `omp`) whose existing history has been recorded as already seen.
