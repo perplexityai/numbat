@@ -92,7 +92,7 @@ public struct NumbatClient: NumbatService {
         let start = clock.now
         defer { Self.log.info("scan finished in \(clock.now - start, privacy: .public)") }
         async let standard = run(["scan", "--emit", "findings"])
-        async let ompScan = Result { try await scanOmp() }
+        async let ompScan = scanOmpCapturingErrors()
         var findings = NDJSON.findings(in: try await standard.stdout)
         var warnings: [String] = []
         var failedSources: Set<String> = []
@@ -110,6 +110,15 @@ public struct NumbatClient: NumbatService {
         let known = Set(findings.map(\.id))
         findings += ompFindings.filter { !known.contains($0.id) }
         return ScanResult(findings: findings, warnings: warnings, failedSources: failedSources)
+    }
+
+    /// `Result`'s async catching initializer is missing from older Swift toolchains (CI's included).
+    private func scanOmpCapturingErrors() async -> Result<[Finding], Error> {
+        do {
+            return .success(try await scanOmp())
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func scanOmp() async throws -> [Finding] {
