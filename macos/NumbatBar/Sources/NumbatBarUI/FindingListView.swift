@@ -7,14 +7,16 @@ struct FindingListView: View {
     let newIDs: Set<String>
     let onSelect: (Finding) -> Void
     let onAcknowledge: ([String]) -> Void
+    let onMuteRule: (String) -> Void
 
     @State private var expanded: Set<String>
 
-    init(groups: [RuleGroup], newIDs: Set<String>, expanded: Set<String> = [], onSelect: @escaping (Finding) -> Void, onAcknowledge: @escaping ([String]) -> Void) {
+    init(groups: [RuleGroup], newIDs: Set<String>, expanded: Set<String> = [], onSelect: @escaping (Finding) -> Void, onAcknowledge: @escaping ([String]) -> Void, onMuteRule: @escaping (String) -> Void) {
         self.groups = groups
         self.newIDs = newIDs
         self.onSelect = onSelect
         self.onAcknowledge = onAcknowledge
+        self.onMuteRule = onMuteRule
         _expanded = State(initialValue: expanded)
     }
 
@@ -25,7 +27,7 @@ struct FindingListView: View {
                     FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: false)
                         .contentShape(Rectangle())
                         .onTapGesture { onSelect(finding) }
-                        .contextMenu { acknowledgeButton([finding.id]) }
+                        .contextMenu { menu([finding.id], group: group) }
                 } else {
                     groupHeader(group)
                     if expanded.contains(group.id) {
@@ -33,7 +35,7 @@ struct FindingListView: View {
                             FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: true)
                                 .contentShape(Rectangle())
                                 .onTapGesture { onSelect(finding) }
-                                .contextMenu { acknowledgeButton([finding.id]) }
+                                .contextMenu { menu([finding.id], group: group) }
                         }
                     }
                 }
@@ -75,7 +77,7 @@ struct FindingListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu { acknowledgeButton(group.findings.map(\.id), label: "Mark All \(group.findings.count) Reviewed") }
+        .contextMenu { menu(group.findings.map(\.id), group: group, label: "Mark All \(group.findings.count) Reviewed") }
         .accessibilityHint(isOpen ? "Collapse" : "Expand")
     }
 
@@ -86,8 +88,11 @@ struct FindingListView: View {
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private func acknowledgeButton(_ ids: [String], label: String = "Mark Reviewed") -> some View {
+    @ViewBuilder
+    private func menu(_ ids: [String], group: RuleGroup, label: String = "Mark Reviewed") -> some View {
         Button(label) { onAcknowledge(ids) }
+        Divider()
+        Button("Mute “\(group.title)”") { onMuteRule(group.ruleID) }
     }
 }
 

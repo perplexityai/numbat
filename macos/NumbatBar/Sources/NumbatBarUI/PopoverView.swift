@@ -106,7 +106,8 @@ public struct PopoverView: View {
                     newIDs: store.newIDs,
                     expanded: expandedGroups,
                     onSelect: { finding in withAnimation(.easeOut(duration: 0.15)) { selected = finding } },
-                    onAcknowledge: { store.acknowledge($0) }
+                    onAcknowledge: { store.acknowledge($0) },
+                    onMuteRule: { store.mute(rule: $0) }
                 )
             }
             .frame(maxHeight: .infinity)
@@ -119,6 +120,13 @@ public struct PopoverView: View {
                 Toggle("Show Reviewed Findings", isOn: $showReviewed)
                 Button("Mark All Reviewed") { store.acknowledgeAll() }
                     .disabled(store.activeFindings.isEmpty)
+                if !store.mutedRuleIDs.isEmpty {
+                    Menu("Muted Rules") {
+                        ForEach(store.mutedRuleIDs.sorted(), id: \.self) { ruleID in
+                            Button("Unmute “\(RuleCatalog.builtIn[ruleID]?.title ?? ruleID)”") { store.unmute(rule: ruleID) }
+                        }
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
