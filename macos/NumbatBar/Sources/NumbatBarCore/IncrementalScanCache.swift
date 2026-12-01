@@ -23,14 +23,15 @@ public actor IncrementalScanCache {
         self.storeURL = storeURL
         guard let storeURL, let data = try? Data(contentsOf: storeURL),
               let snapshot = try? NDJSON.makeDecoder().decode(Snapshot.self, from: data) else { return }
-        modified = snapshot.modified.mapValues { Date(timeIntervalSince1970: $0) }
+        modified = snapshot.modified.mapValues { Date(timeIntervalSinceReferenceDate: $0) }
         findingsByFile = snapshot.findingsByFile
         unattributed = snapshot.unattributed
         binaryStamp = snapshot.binaryStamp
     }
 
-    /// mtimes are stored as raw seconds so they round-trip exactly; an ISO string would drop
-    /// sub-second precision and make every file look changed after a relaunch.
+    /// mtimes are stored as `Date`'s own reference-date seconds so they round-trip bit-exactly.
+    /// ISO strings drop sub-second precision, and converting to 1970-based seconds rounds the
+    /// fraction; either makes unchanged files look modified after a relaunch.
     private struct Snapshot: Codable {
         var modified: [String: Double]
         var findingsByFile: [String: [Finding]]
@@ -41,7 +42,7 @@ public actor IncrementalScanCache {
     private func persist() {
         guard let storeURL else { return }
         let snapshot = Snapshot(
-            modified: modified.mapValues(\.timeIntervalSince1970),
+            modified: modified.mapValues(\.timeIntervalSinceReferenceDate),
             findingsByFile: findingsByFile,
             unattributed: unattributed,
             binaryStamp: binaryStamp

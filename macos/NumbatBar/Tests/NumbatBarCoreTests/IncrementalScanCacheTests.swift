@@ -37,7 +37,7 @@ import Testing
 
     @Test func persistedCacheSurvivesRelaunchWithExactMtimes() async {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("cache-\(UUID().uuidString).json")
-        let fractional = Date(timeIntervalSince1970: 1_764_600_000.123456)
+        let fractional = Date(timeIntervalSinceReferenceDate: 786_293_215.123456789)
         var f = finding("a1", file: "/a")
         f.timestamp = Date(timeIntervalSince1970: 1_764_600_000.5)
         await IncrementalScanCache(storeURL: url).applyFull([f], files: ["/a": fractional], binaryStamp: "v1")
