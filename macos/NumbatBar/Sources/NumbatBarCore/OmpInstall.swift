@@ -27,6 +27,8 @@ public struct OmpInstall: Hashable, Sendable {
 
     public var environment: [String: String] { ["PI_CODING_AGENT_DIR": agentDir] }
 
+    public var sessionsDir: String { agentDir + "/sessions" }
+
     public func owns(path: String) -> Bool {
         path.hasPrefix(agentDir + "/")
     }

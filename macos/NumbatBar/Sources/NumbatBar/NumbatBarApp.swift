@@ -12,12 +12,13 @@ final class AppModel {
         let preferences = Preferences()
         let locator = NumbatLocator()
         let omp = OmpInstall.detect()
+        let ompCache = IncrementalScanCache()
         var tails = [RecordFileTail(path: LiveRecordFiles.standard())]
         if omp != nil {
             tails.append(RecordFileTail(path: LiveRecordFiles.omp(), sourceAgentOverride: OmpInstall.sourceAgent))
         }
         store = MonitorStore(preferences: preferences, notifier: notifier, scansOmp: omp != nil, liveTails: tails) { prefs in
-            NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath), omp: omp)
+            NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath), omp: omp, ompCache: ompCache)
         }
         if preferences.notifyThreshold != nil { notifier.requestAuthorization() }
         store.startScheduling()

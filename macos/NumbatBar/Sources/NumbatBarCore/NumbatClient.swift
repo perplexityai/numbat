@@ -41,11 +41,17 @@ public enum LiveRecordFiles {
 public struct NumbatClient: NumbatService {
     public var binaryPath: String?
     public var omp: OmpInstall?
+    /// Shared across scans so omp rescans only read changed session files. Nil means always full.
+    public var ompCache: IncrementalScanCache?
     public var homeDirectory: String
 
-    public init(binaryPath: String?, omp: OmpInstall? = nil, homeDirectory: String = NSHomeDirectory()) {
+    /// Files per `numbat scan --path …` invocation, keeping argv well under ARG_MAX.
+    static let pathBatchSize = 200
+
+    public init(binaryPath: String?, omp: OmpInstall? = nil, ompCache: IncrementalScanCache? = nil, homeDirectory: String = NSHomeDirectory()) {
         self.binaryPath = binaryPath
         self.omp = omp
+        self.ompCache = ompCache
         self.homeDirectory = homeDirectory
     }
 
@@ -66,8 +72,33 @@ public struct NumbatClient: NumbatService {
 
     private func scanOmp() async throws -> [Finding] {
         guard let omp else { return [] }
+        guard let ompCache, let binaryPath else { return try await fullOmpScan(omp) }
+        let files = IncrementalScanCache.sessionFiles(under: omp.sessionsDir)
+        let stamp = Self.binaryStamp(binaryPath)
+        switch await ompCache.plan(files: files, binaryStamp: stamp) {
+        case .full:
+            await ompCache.applyFull(try await fullOmpScan(omp), files: files, binaryStamp: stamp)
+        case .partial(let changed, let removed):
+            var rescanned: [Finding] = []
+            for start in stride(from: 0, to: changed.count, by: Self.pathBatchSize) {
+                let batch = changed[start..<min(start + Self.pathBatchSize, changed.count)]
+                let args = ["scan", "--emit", "findings"] + batch.flatMap { ["--path", $0] }
+                rescanned += NDJSON.findings(in: try await run(args, environment: omp.environment).stdout)
+            }
+            await ompCache.applyPartial(omp.relabel(rescanned), changed: changed, removed: removed, files: files)
+        }
+        return await ompCache.findings
+    }
+
+    private func fullOmpScan(_ omp: OmpInstall) async throws -> [Finding] {
         let result = try await run(["scan", "--agent", "pi", "--emit", "findings"], environment: omp.environment)
         return omp.relabel(NDJSON.findings(in: result.stdout))
+    }
+
+    /// Changes when the numbat binary is replaced, since new rules invalidate cached findings.
+    static func binaryStamp(_ path: String) -> String {
+        let modified = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(path)@\(modified)"
     }
 
     public func agents() async throws -> [AgentStatus] {
