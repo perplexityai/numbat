@@ -12,7 +12,8 @@ final class AppModel {
         let preferences = Preferences()
         let locator = NumbatLocator()
         let omp = OmpInstall.detect()
-        let ompCache = IncrementalScanCache()
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let ompCache = IncrementalScanCache(storeURL: support.appendingPathComponent("NumbatBar/omp-scan-cache.json"))
         var tails = [RecordFileTail(path: LiveRecordFiles.standard())]
         if omp != nil {
             tails.append(RecordFileTail(path: LiveRecordFiles.omp(), sourceAgentOverride: OmpInstall.sourceAgent))
