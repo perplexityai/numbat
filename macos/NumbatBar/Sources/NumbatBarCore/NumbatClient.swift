@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -65,7 +66,7 @@ public struct NumbatClient: NumbatService {
     public func scan() async throws -> [Finding] {
         let clock = ContinuousClock()
         let start = clock.now
-        defer { Self.log.info("scan finished in \(clock.now - start)") }
+        defer { Self.log.info("scan finished in \(clock.now - start, privacy: .public)") }
         async let standard = run(["scan", "--emit", "findings"])
         async let ompScan: [Finding] = scanOmp()
         var findings = NDJSON.findings(in: try await standard.stdout)
@@ -86,7 +87,7 @@ public struct NumbatClient: NumbatService {
         switch plan {
         case .full:
             await ompCache.applyFull(try await fullOmpScan(omp), files: files, binaryStamp: stamp)
-            Self.log.info("omp full scan: \(files.count) files, listing \(listed - start), total \(clock.now - start)")
+            Self.log.info("omp full scan: \(files.count) files, listing \(listed - start, privacy: .public), total \(clock.now - start, privacy: .public)")
         case .partial(let changed, let removed):
             var rescanned: [Finding] = []
             for batchStart in stride(from: 0, to: changed.count, by: Self.pathBatchSize) {
@@ -95,7 +96,7 @@ public struct NumbatClient: NumbatService {
                 rescanned += NDJSON.findings(in: try await run(args, environment: omp.environment).stdout)
             }
             await ompCache.applyPartial(omp.relabel(rescanned), changed: changed, removed: removed, files: files)
-            Self.log.info("omp incremental scan: \(changed.count) changed, \(removed.count) removed of \(files.count), listing \(listed - start), total \(clock.now - start)")
+            Self.log.info("omp incremental scan: \(changed.count) changed, \(removed.count) removed of \(files.count), listing \(listed - start, privacy: .public), total \(clock.now - start, privacy: .public)")
         }
         return await ompCache.findings
     }
@@ -107,10 +108,11 @@ public struct NumbatClient: NumbatService {
         return omp.relabel(NDJSON.findings(in: result.stdout))
     }
 
-    /// Changes when the numbat binary is replaced, since new rules invalidate cached findings.
+    /// Identifies the numbat build: new rules invalidate cached findings. Hashing the content (not
+    /// the mtime) keeps the cache across reproducible rebuilds of the same source.
     static func binaryStamp(_ path: String) -> String {
-        let modified = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "\(path)@\(modified)"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return path }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     public func agents() async throws -> [AgentStatus] {
