@@ -27,6 +27,7 @@ final class AppModel {
             guard let self, let finding = self.store.findings.first(where: { $0.id == id }) else { return }
             self.findingWindow.show(finding, store: self.store)
         }
+        store.startScheduling()
     }
 
     func resolvedBinaryPath() -> String? {
