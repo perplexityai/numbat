@@ -57,6 +57,7 @@ nonisolated(unsafe) let scenarios: [Scenario] = [
     Scenario("05b-agent-filter-omp", setup: scanned(), view: { AnyView(PopoverView(store: $0, agentFilter: "omp")) }),
     Scenario("06-detail-omp-timeline", setup: scanned(), view: popover(selected: Fixtures.findings[0])),
     Scenario("06b-detail-long-command", setup: scanned(), view: popover(selected: Fixtures.findings[4])),
+    Scenario("06c-detail-check-command", setup: scanned(), view: popover(selected: Fixtures.findings[5])),
     Scenario("07-detail-live-command", setup: { service, store in
         service.timelineError = FixtureError()
         await scanned()(service, store)
