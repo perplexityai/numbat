@@ -3,14 +3,21 @@
 # from this checkout, wrapped in a minimal LSUIElement bundle and ad-hoc signed.
 #
 #   macos/NumbatBar/scripts/bundle.sh            # -> macos/NumbatBar/build/NumbatBar.app
+#   macos/NumbatBar/scripts/bundle.sh --install  # also installs to /Applications and relaunches it
 #   NUMBATBAR_SKIP_CLI=1 macos/NumbatBar/scripts/bundle.sh   # use an installed numbat instead
 set -euo pipefail
+
+install=0
+[[ "${1:-}" == "--install" ]] && install=1
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 out="$here/build"
 app="$out/NumbatBar.app"
 version="${NUMBATBAR_VERSION:-0.1.0}"
+# Build number: commits on this branch, so every build orders correctly; commit for traceability.
+build="$(git -C "$repo" rev-list --count HEAD)"
+commit="$(git -C "$repo" rev-parse --short HEAD)$(git -C "$repo" diff --quiet HEAD -- || echo -dirty)"
 
 swift build --package-path "$here" -c release --arch arm64 --arch x86_64
 bin_dir="$(swift build --package-path "$here" -c release --arch arm64 --arch x86_64 --show-bin-path)"
@@ -45,7 +52,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$build</string>
+  <key>NumbatBarCommit</key><string>$commit</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHumanReadableCopyright</key><string>Apache-2.0</string>
@@ -54,4 +62,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "$app"
-echo "$app"
+echo "$app ($version, build $build, $commit)"
+
+if (( install )); then
+  dest="/Applications/NumbatBar.app"
+  pkill -x NumbatBar || true
+  rm -rf "$dest"
+  ditto "$app" "$dest"
+  open "$dest"
+  echo "installed $dest"
+fi
