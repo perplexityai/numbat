@@ -43,6 +43,20 @@ public struct CoverageView: View {
             }
             .buttonStyle(.plain)
 
+            // Hooks from before the stable CLI copy existed point at a binary that may move.
+            if wired > 0, !FileManager.default.fileExists(atPath: StableCLI.path()) {
+                HStack(alignment: .firstTextBaseline) {
+                    Label("Hooks call a numbat binary that may move. Repair so monitoring keeps working.", systemImage: "wrench.and.screwdriver")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    Button("Repair") { Task { await store.repairHooks() } }
+                        .controlSize(.small)
+                        .disabled(!store.hookChangesInFlight.isEmpty)
+                }
+            }
+
             if isExpanded {
                 Text("Hooks see activity as it happens. Without them, findings appear only when saved sessions are scanned. Installing edits the agent's config; some agents ask you to trust the hook before it runs.")
                     .font(.caption)
