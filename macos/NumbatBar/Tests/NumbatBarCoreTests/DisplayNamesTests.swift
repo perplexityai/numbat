@@ -16,4 +16,9 @@ import Testing
     @Test func nilAgentIsUnknown() {
         #expect(DisplayNames.agent(nil) == "Unknown agent")
     }
+
+    @Test(arguments: [("message.assistant", "reply"), ("command.exec", "ran"), ("mcp.call", "call"), ("odd", "odd")])
+    func eventTypeLabels(_ raw: String, _ expected: String) {
+        #expect(DisplayNames.eventType(raw) == expected)
+    }
 }

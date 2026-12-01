@@ -78,6 +78,10 @@ public struct TimelineSession: Decodable, Hashable, Sendable {
 public struct Timeline: Decodable, Sendable {
     public var sessions: [TimelineSession]
 
+    public init(sessions: [TimelineSession]) {
+        self.sessions = sessions
+    }
+
     public static func decode(_ data: Data) throws -> Timeline {
         try NDJSON.makeDecoder().decode(Timeline.self, from: data)
     }

@@ -35,6 +35,8 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
     public var timestamp: Date?
     public var detectedAt: Date?
     public var contentPreview: String?
+    /// The command a live hook saw, when the finding came from a pre-action hook.
+    public var observedCommand: String?
     public var tags: [String]
     public var evidence: [EvidenceRef]
     /// Event IDs the rule matched on; used to locate the finding inside `numbat timeline`.
@@ -57,6 +59,7 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         case timestamp
         case detectedAt = "detected_at"
         case contentPreview = "observed_content_preview"
+        case observedCommand = "observed_command"
         case tags
         case evidence = "evidence_refs"
         case citedEventIDs = "cited_event_ids"
@@ -107,6 +110,7 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
         timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp)
         detectedAt = try c.decodeIfPresent(Date.self, forKey: .detectedAt)
         contentPreview = try c.decodeIfPresent(String.self, forKey: .contentPreview)
+        observedCommand = try c.decodeIfPresent(String.self, forKey: .observedCommand)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         evidence = try c.decodeIfPresent([EvidenceRef].self, forKey: .evidence) ?? []
         citedEventIDs = try c.decodeIfPresent([String].self, forKey: .citedEventIDs) ?? []
