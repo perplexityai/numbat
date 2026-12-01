@@ -78,6 +78,11 @@ struct FindingDetailView: View {
                             }
                         }
                     }
+                    RemediationSection(
+                        guidance: Remediation.for(ruleID: finding.ruleID),
+                        sessionLog: finding.evidence.first?.localPath,
+                        project: loadedProject
+                    )
                     section("What the agent did") { timelineContent }
                     if let evidence = finding.evidence.first, let path = evidence.localPath {
                         section("Evidence") { evidenceRow(path: path, line: evidence.line) }
@@ -209,10 +214,13 @@ struct FindingDetailView: View {
         }
     }
 
+    private var loadedProject: String? {
+        if case .loaded(let session) = timeline { return session.projectPath }
+        return nil
+    }
+
     private var resumeCommand: String? {
-        var project: String?
-        if case .loaded(let session) = timeline { project = session.projectPath }
-        return ResumeCommand.omp(for: finding, projectPath: project)
+        ResumeCommand.omp(for: finding, projectPath: loadedProject)
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
