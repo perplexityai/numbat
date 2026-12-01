@@ -4,6 +4,7 @@ A macOS menu bar app for numbat. It shows what your AI coding agents did that de
 
 - The menu bar icon is a plain checkmark shield when nothing needs attention. It turns into a tinted shield with a count when unreviewed findings of medium severity or higher exist.
 - The popover lists findings grouped by rule and can be filtered by severity or agent. Selecting one shows why the rule fired, the command involved, and the surrounding session reconstructed with `numbat timeline`. The pop-out button moves a finding into its own window, which stays open while you investigate.
+- Each finding has a **What to check** section. It gives the question that decides whether the finding matters and what to do if the answer is no, rated as review, rotate if unexpected, or act now if unexpected. Where useful there's a command to copy, filled in with the session's project. For rules that touch secrets, it also points out that whatever the agent read reached the model provider and the session log on disk.
 - **Mark Reviewed** clears a single finding. **Mute rule** hides every finding from a rule you accept, such as your own permission-mode choices. Muted rules can be restored from the ⋯ menu.
 - Notifications fire for new findings at or above a chosen severity, and clicking one opens that finding. The first scan of each source is a silent baseline, so existing history never causes an alert burst.
 - **Live monitoring** shows which agents have numbat hooks. Turning a hook on or off asks for confirmation first, because it edits that agent's configuration.
