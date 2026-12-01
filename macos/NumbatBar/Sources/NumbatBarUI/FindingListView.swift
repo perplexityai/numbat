@@ -108,8 +108,16 @@ struct FindingRow: View {
                 .frame(width: 16)
                 .opacity(indent ? 0 : 1)
             VStack(alignment: .leading, spacing: 1) {
-                Text(indent ? DisplayNames.agent(finding.sourceAgent) : finding.title)
-                    .lineLimit(1)
+                // Inside a group every row shares the title, so lead with what differs.
+                if indent, let gist = finding.gist {
+                    Text(gist)
+                        .font(.callout.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text(indent ? DisplayNames.agent(finding.sourceAgent) : finding.title)
+                        .lineLimit(1)
+                }
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -131,9 +139,9 @@ struct FindingRow: View {
 
     private var subtitle: String {
         var parts: [String] = []
-        if !indent { parts.append(DisplayNames.agent(finding.sourceAgent)) }
+        if !indent || finding.gist != nil { parts.append(DisplayNames.agent(finding.sourceAgent)) }
         if let when = finding.occurredAt { parts.append(RelativeTime.string(when)) }
-        if let preview = finding.contentPreview, !preview.isEmpty { parts.append(preview) }
+        if !indent, let gist = finding.gist { parts.append(gist) }
         return parts.joined(separator: " · ")
     }
 }

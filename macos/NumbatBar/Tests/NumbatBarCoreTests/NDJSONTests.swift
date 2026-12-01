@@ -34,6 +34,17 @@ import Testing
         #expect(finding.occurredAt == finding.detectedAt)
     }
 
+    @Test func gistPrefersCommandAndCollapsesWhitespace() {
+        var finding = makeFinding("f")
+        #expect(finding.gist == nil)
+        finding.contentPreview = "auto"
+        #expect(finding.gist == "auto")
+        finding.observedCommand = "cat \\\n  ~/.ssh/id_ed25519\n| head"
+        #expect(finding.gist == "cat \\ ~/.ssh/id_ed25519 | head")
+        finding.observedCommand = "  \n "
+        #expect(finding.gist == "auto")
+    }
+
     @Test(arguments: [
         "2026-12-01T16:49:57Z",
         "2026-12-01T16:49:57.7Z",

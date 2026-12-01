@@ -47,6 +47,17 @@ public struct Finding: Codable, Hashable, Identifiable, Sendable {
     /// When the underlying activity happened, falling back to when numbat noticed it.
     public var occurredAt: Date? { timestamp ?? detectedAt }
 
+    /// One line that tells this finding apart from others of the same rule: the command it
+    /// saw, else the content preview. Whitespace (including newlines) is collapsed.
+    public var gist: String? {
+        for candidate in [observedCommand, contentPreview] {
+            guard let candidate else { continue }
+            let line = candidate.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !line.isEmpty { return line }
+        }
+        return nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case findingID = "finding_id"
         case ruleID = "rule_id"
