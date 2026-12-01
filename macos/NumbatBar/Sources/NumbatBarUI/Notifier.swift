@@ -75,7 +75,8 @@ public final class UserNotifier: NSObject, FindingNotifier, UNUserNotificationCe
             content.title = "\(findings.count) new agent findings"
             content.subtitle = "Worst: \(worst.title)"
         }
-        content.body = RuleCatalog.builtIn[worst.ruleID]?.description ?? worst.ruleID
+        let guidance = Remediation.for(ruleID: worst.ruleID)
+        content.body = "\(guidance.question) \(guidance.urgency.label)."
         content.sound = worst.severity >= .high ? .default : nil
         content.threadIdentifier = "numbat.findings"
         content.userInfo = [Self.findingIDKey: worst.id]
