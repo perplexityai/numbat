@@ -1,0 +1,126 @@
+import NumbatBarCore
+import SwiftUI
+
+/// Findings grouped by rule. Groups with several findings collapse to one row until expanded.
+struct FindingListView: View {
+    let groups: [RuleGroup]
+    let newIDs: Set<String>
+    let onSelect: (Finding) -> Void
+    let onAcknowledge: ([String]) -> Void
+
+    @State private var expanded: Set<String> = []
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(groups) { group in
+                if group.findings.count == 1, let finding = group.findings.first {
+                    FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: false)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onSelect(finding) }
+                        .contextMenu { acknowledgeButton([finding.id]) }
+                } else {
+                    groupHeader(group)
+                    if expanded.contains(group.id) {
+                        ForEach(group.findings) { finding in
+                            FindingRow(finding: finding, isNew: newIDs.contains(finding.id), indent: true)
+                                .contentShape(Rectangle())
+                                .onTapGesture { onSelect(finding) }
+                                .contextMenu { acknowledgeButton([finding.id]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func groupHeader(_ group: RuleGroup) -> some View {
+        let isOpen = expanded.contains(group.id)
+        let freshCount = group.findings.filter { newIDs.contains($0.id) }.count
+        return Button {
+            withAnimation(.easeOut(duration: 0.15)) {
+                if isOpen { expanded.remove(group.id) } else { expanded.insert(group.id) }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: group.severity.symbol)
+                    .foregroundStyle(group.severity.color)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(group.title)
+                        .lineLimit(1)
+                    Text(groupSubtitle(group, freshCount: freshCount))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text("\(group.findings.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { acknowledgeButton(group.findings.map(\.id), label: "Mark All \(group.findings.count) Reviewed") }
+        .accessibilityHint(isOpen ? "Collapse" : "Expand")
+    }
+
+    private func groupSubtitle(_ group: RuleGroup, freshCount: Int) -> String {
+        var parts = [group.agents.map(DisplayNames.agent).joined(separator: ", ")]
+        if let latest = group.latest { parts.append("latest \(RelativeTime.string(latest))") }
+        if freshCount > 0 { parts.append("\(freshCount) new") }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func acknowledgeButton(_ ids: [String], label: String = "Mark Reviewed") -> some View {
+        Button(label) { onAcknowledge(ids) }
+    }
+}
+
+struct FindingRow: View {
+    let finding: Finding
+    let isNew: Bool
+    let indent: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: finding.severity.symbol)
+                .foregroundStyle(finding.severity.color)
+                .frame(width: 16)
+                .opacity(indent ? 0 : 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(indent ? DisplayNames.agent(finding.sourceAgent) : finding.title)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if isNew {
+                Text("New")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
+        .padding(.leading, indent ? 18 : 0)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if !indent { parts.append(DisplayNames.agent(finding.sourceAgent)) }
+        if let when = finding.occurredAt { parts.append(RelativeTime.string(when)) }
+        if let preview = finding.contentPreview, !preview.isEmpty { parts.append(preview) }
+        return parts.joined(separator: " · ")
+    }
+}
