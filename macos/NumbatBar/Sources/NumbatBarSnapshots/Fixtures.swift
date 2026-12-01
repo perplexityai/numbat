@@ -43,9 +43,10 @@ enum Fixtures {
     static let findings: [Finding] = [
         finding("f1", "secrets.read_private_key", "Private-key or credential-file access", .high, agent: "omp", minutesAgo: 3),
         finding("f2", "integrity.git_hooks_bypass", "Git hook bypass", .medium, agent: "omp", minutesAgo: 8, command: "git commit --no-verify -m wip"),
-        finding("f3", "integrity.git_hooks_bypass", "Git hook bypass", .medium, agent: "claude-code", minutesAgo: 60 * 5),
-        finding("f4", "integrity.git_hooks_bypass", "Git hook bypass", .medium, agent: "codex", minutesAgo: 60 * 26),
-        finding("f5", "secrets.agent_read_env", "Agent read a .env file", .medium, agent: "omp", minutesAgo: 42),
+        finding("f3", "integrity.git_hooks_bypass", "Git hook bypass", .medium, agent: "claude-code", minutesAgo: 60 * 5, command: "git push --no-verify origin feature/payments"),
+        finding("f4", "integrity.git_hooks_bypass", "Git hook bypass", .medium, agent: "codex", minutesAgo: 60 * 26, command: "git -c core.hooksPath=/dev/null commit -am 'fix tests'"),
+        finding("f5", "secrets.agent_read_env", "Agent read a .env file", .medium, agent: "omp", minutesAgo: 42,
+                command: "set -a; source .env.production; set +a; for svc in api worker scheduler; do curl -s -H \"Authorization: Bearer $DEPLOY_TOKEN\" https://deploy.internal/v1/services/$svc/restart | jq -r '.status'; done; psql \"$DATABASE_URL\" -c 'select count(*) from users'; aws s3 ls s3://$BACKUP_BUCKET --recursive | tail -20"),
         finding("f6", "source.git_remote_tamper", "Git remote rewritten", .medium, agent: "muse-code", minutesAgo: 60 * 30),
         finding("f7", "tamper.guardrails_off", "Session used a reduced-approval permission mode", .low, agent: "claude-code", minutesAgo: 60 * 2, preview: "auto"),
         finding("f8", "tamper.guardrails_off", "Session used a reduced-approval permission mode", .low, agent: "claude-code", minutesAgo: 60 * 50, preview: "bypassPermissions"),
