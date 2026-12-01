@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class AppModel {
     let notifier = UserNotifier()
+    let findingWindow = FindingWindow()
     let store: MonitorStore
 
     init() {
@@ -22,7 +23,10 @@ final class AppModel {
             NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath), omp: omp, ompCache: ompCache)
         }
         if preferences.notifyThreshold != nil { notifier.requestAuthorization() }
-        store.startScheduling()
+        notifier.onOpenFinding = { [weak self] id in
+            guard let self, let finding = self.store.findings.first(where: { $0.id == id }) else { return }
+            self.findingWindow.show(finding, store: self.store)
+        }
     }
 
     func resolvedBinaryPath() -> String? {
@@ -36,7 +40,7 @@ struct NumbatBarApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            PopoverView(store: model.store, notifier: model.notifier)
+            PopoverView(store: model.store, notifier: model.notifier, onPopOut: { model.findingWindow.show($0, store: model.store) })
         } label: {
             MenuBarLabel(store: model.store)
         }
