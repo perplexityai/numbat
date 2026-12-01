@@ -5,19 +5,34 @@ public protocol NumbatService: Sendable {
     func scan() async throws -> [Finding]
     func agents() async throws -> [AgentStatus]
     func timeline(artifactPath: String) async throws -> Timeline
-    func installHooks(agent: String) async throws
-    func uninstallHooks(agent: String) async throws
+    func installHooks(_ agent: AgentStatus) async throws
+    func uninstallHooks(_ agent: AgentStatus) async throws
     func version() async throws -> String
 }
 
 public enum NumbatClientError: Error, LocalizedError, Equatable {
     case binaryNotFound
+    case agentNotHookable(String)
 
     public var errorDescription: String? {
         switch self {
         case .binaryNotFound:
             "numbat CLI not found. Install it with `go install github.com/perplexityai/numbat/cmd/numbat@latest` or set its path in Settings."
+        case .agentNotHookable(let agent):
+            "\(agent) has no numbat live integration."
         }
+    }
+}
+
+/// Where live hooks write records. The app tails these files.
+public enum LiveRecordFiles {
+    public static func standard(homeDirectory: String = NSHomeDirectory()) -> String {
+        "\(homeDirectory)/.numbat/records.ndjson"
+    }
+
+    /// omp hooks report as `pi`; a separate file keeps them distinguishable from real Pi.
+    public static func omp(homeDirectory: String = NSHomeDirectory()) -> String {
+        "\(homeDirectory)/.numbat/omp-records.ndjson"
     }
 }
 
@@ -25,35 +40,62 @@ public enum NumbatClientError: Error, LocalizedError, Equatable {
 /// which the user triggers explicitly.
 public struct NumbatClient: NumbatService {
     public var binaryPath: String?
+    public var omp: OmpInstall?
+    public var homeDirectory: String
 
-    public init(binaryPath: String?) {
+    public init(binaryPath: String?, omp: OmpInstall? = nil, homeDirectory: String = NSHomeDirectory()) {
         self.binaryPath = binaryPath
+        self.omp = omp
+        self.homeDirectory = homeDirectory
     }
 
-    private func run(_ arguments: [String]) async throws -> ProcessResult {
+    private func run(_ arguments: [String], environment: [String: String] = [:]) async throws -> ProcessResult {
         guard let binaryPath else { throw NumbatClientError.binaryNotFound }
-        return try await ProcessRunner.runChecked(binaryPath, arguments)
+        return try await ProcessRunner.runChecked(binaryPath, arguments, environment: environment)
     }
 
+    /// Scans numbat's default agent locations and, when present, omp's session store, concurrently.
     public func scan() async throws -> [Finding] {
-        let result = try await run(["scan", "--emit", "findings"])
-        return NDJSON.findings(in: result.stdout)
+        async let standard = run(["scan", "--emit", "findings"])
+        async let ompScan: [Finding] = scanOmp()
+        var findings = NDJSON.findings(in: try await standard.stdout)
+        let known = Set(findings.map(\.id))
+        findings += try await ompScan.filter { !known.contains($0.id) }
+        return findings
+    }
+
+    private func scanOmp() async throws -> [Finding] {
+        guard let omp else { return [] }
+        let result = try await run(["scan", "--agent", "pi", "--emit", "findings"], environment: omp.environment)
+        return omp.relabel(NDJSON.findings(in: result.stdout))
     }
 
     public func agents() async throws -> [AgentStatus] {
-        try AgentStatus.decodeList(try await run(["agents", "--format", "json"]).stdout)
+        var list = try AgentStatus.decodeList(try await run(["agents", "--format", "json"]).stdout)
+        if let omp {
+            let scoped = try AgentStatus.decodeList(try await run(["agents", "--format", "json"], environment: omp.environment).stdout)
+            if let row = omp.agentRow(fromPiScopedAgents: scoped) { list.append(row) }
+        }
+        return list
     }
 
     public func timeline(artifactPath: String) async throws -> Timeline {
-        try Timeline.decode(try await run(["timeline", "--path", artifactPath, "--format", "json"]).stdout)
+        let environment = omp.map { $0.owns(path: artifactPath) ? $0.environment : [:] } ?? [:]
+        return try Timeline.decode(try await run(["timeline", "--path", artifactPath, "--format", "json"], environment: environment).stdout)
     }
 
-    public func installHooks(agent: String) async throws {
-        _ = try await run(["hook", "install", "--agent", agent, "--emit", "all"])
+    public func installHooks(_ agent: AgentStatus) async throws {
+        guard let name = agent.cliName else { throw NumbatClientError.agentNotHookable(agent.agent) }
+        let output = agent.environment.isEmpty ? LiveRecordFiles.standard(homeDirectory: homeDirectory) : LiveRecordFiles.omp(homeDirectory: homeDirectory)
+        _ = try await run(
+            ["hook", "install", "--agent", name, "--emit", "findings", "--output", "file", "--output-file", output],
+            environment: agent.environment
+        )
     }
 
-    public func uninstallHooks(agent: String) async throws {
-        _ = try await run(["hook", "uninstall", "--agent", agent])
+    public func uninstallHooks(_ agent: AgentStatus) async throws {
+        guard let name = agent.cliName else { throw NumbatClientError.agentNotHookable(agent.agent) }
+        _ = try await run(["hook", "uninstall", "--agent", name], environment: agent.environment)
     }
 
     public func version() async throws -> String {

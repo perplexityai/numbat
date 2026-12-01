@@ -17,36 +17,49 @@ public final class MonitorStore {
     }
 
     public private(set) var phase: Phase = .idle
-    public private(set) var findings: [Finding] = []
     public private(set) var agents: [AgentStatus] = []
     public private(set) var lastScanAt: Date?
     public private(set) var acknowledgedIDs: Set<String>
-    /// Findings first seen in the most recent scan; highlighted in the list.
+    /// Findings that arrived since launch and are not yet reviewed; highlighted in the list.
     public private(set) var newIDs: Set<String> = []
     /// Agents whose hook install/uninstall is in flight.
     public private(set) var hookChangesInFlight: Set<String> = []
     public private(set) var hookError: String?
+
+    private var scannedFindings: [Finding] = []
+    private var liveFindings: [Finding] = []
+    private var liveTails: [RecordFileTail]
+    private var hasReadLiveHistory = false
 
     public let preferences: Preferences
     private let makeService: @Sendable (Preferences) -> NumbatService
     private let notifier: FindingNotifier?
     private let now: @Sendable () -> Date
     private var scheduler: Task<Void, Never>?
+    private var livePoller: Task<Void, Never>?
 
     public init(
         preferences: Preferences,
         notifier: FindingNotifier? = nil,
+        liveTails: [RecordFileTail] = [],
         now: @escaping @Sendable () -> Date = Date.init,
         makeService: @escaping @Sendable (Preferences) -> NumbatService
     ) {
         self.preferences = preferences
         self.notifier = notifier
+        self.liveTails = liveTails
         self.now = now
         self.makeService = makeService
         self.acknowledgedIDs = preferences.acknowledgedIDs
     }
 
     // MARK: Derived state
+
+    /// Scan results plus live hook findings the scan has not (yet) reproduced.
+    public var findings: [Finding] {
+        let scannedIDs = Set(scannedFindings.map(\.id))
+        return scannedFindings + liveFindings.filter { !scannedIDs.contains($0.id) }
+    }
 
     public var activeFindings: [Finding] { findings.filter { !acknowledgedIDs.contains($0.id) } }
     public var summary: FindingSummary { FindingSummary(findings: activeFindings) }
@@ -65,36 +78,61 @@ public final class MonitorStore {
         guard phase != .scanning else { return }
         phase = .scanning
         let service = makeService(preferences)
-        async let agentsResult = Result { try await service.agents() }
+        // Agent coverage is quick; publish it without waiting for the (possibly minutes-long) scan.
+        let agentsTask = Task { [weak self] in
+            if let list = try? await service.agents() { self?.agents = list }
+        }
         do {
             let scanned = try await service.scan()
-            findings = scanned
+            scannedFindings = scanned
             lastScanAt = now()
             phase = .idle
             await recordNewFindings(scanned)
         } catch {
             phase = .failed(error.localizedDescription)
         }
-        if case .success(let list) = await agentsResult {
-            agents = list
-        }
+        await agentsTask.value
     }
 
     private func recordNewFindings(_ scanned: [Finding]) async {
         let seen = preferences.seenIDs
         let fresh = scanned.filter { !seen.contains($0.id) }
         let isBaseline = !preferences.hasCompletedFirstScan
-        newIDs = isBaseline ? [] : Set(fresh.map(\.id))
         preferences.seenIDs = seen.union(scanned.map(\.id))
         preferences.hasCompletedFirstScan = true
-        guard !isBaseline, let threshold = preferences.notifyThreshold, let notifier else { return }
-        let alerts = fresh.filter { $0.severity >= threshold && !acknowledgedIDs.contains($0.id) }
+        guard !isBaseline else { return }
+        await announce(fresh)
+    }
+
+    private func announce(_ fresh: [Finding]) async {
+        let unreviewed = fresh.filter { !acknowledgedIDs.contains($0.id) }
+        newIDs.formUnion(unreviewed.map(\.id))
+        guard let threshold = preferences.notifyThreshold, let notifier else { return }
+        let alerts = unreviewed.filter { $0.severity >= threshold }
         if !alerts.isEmpty { await notifier.notify(alerts) }
     }
 
-    /// Scans now and then every `preferences.scanIntervalMinutes`. Calling again restarts the schedule.
-    public func startScheduling() {
-        scheduler?.cancel()
+    /// Reads records appended by live hooks. The first read after launch is history and only
+    /// marks findings as seen; later reads announce unseen findings immediately.
+    public func pollLiveRecords() async {
+        var arrived: [Finding] = []
+        for index in liveTails.indices {
+            arrived += liveTails[index].readNew()
+        }
+        let isHistory = !hasReadLiveHistory
+        hasReadLiveHistory = true
+        guard !arrived.isEmpty else { return }
+        let known = Set(liveFindings.map(\.id))
+        liveFindings += arrived.filter { !known.contains($0.id) }
+        let seen = preferences.seenIDs
+        preferences.seenIDs = seen.union(arrived.map(\.id))
+        if !isHistory { await announce(arrived.filter { !seen.contains($0.id) }) }
+    }
+
+    /// Scans now and then every `preferences.scanIntervalMinutes`, and polls live hook records
+    /// every few seconds. Calling again restarts the schedule.
+    public func startScheduling(livePollInterval: Duration = .seconds(3)) {
+        stopScheduling()
         scheduler = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -103,11 +141,21 @@ public final class MonitorStore {
                 try? await Task.sleep(for: .seconds(minutes * 60))
             }
         }
+        guard !liveTails.isEmpty else { return }
+        livePoller = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pollLiveRecords()
+                try? await Task.sleep(for: livePollInterval)
+            }
+        }
     }
 
     public func stopScheduling() {
         scheduler?.cancel()
         scheduler = nil
+        livePoller?.cancel()
+        livePoller = nil
     }
 
     // MARK: Triage
@@ -133,22 +181,24 @@ public final class MonitorStore {
 
     // MARK: Live hooks
 
+    /// Installs or removes numbat hooks for `agent`. In-flight changes are keyed by the agent row,
+    /// since omp and Pi share numbat's `pi` integration.
     public func setHooks(installed: Bool, agent: AgentStatus) async {
-        guard let name = agent.cliName, !hookChangesInFlight.contains(name) else { return }
-        hookChangesInFlight.insert(name)
+        guard agent.cliName != nil, !hookChangesInFlight.contains(agent.id) else { return }
+        hookChangesInFlight.insert(agent.id)
         hookError = nil
         let service = makeService(preferences)
         do {
             if installed {
-                try await service.installHooks(agent: name)
+                try await service.installHooks(agent)
             } else {
-                try await service.uninstallHooks(agent: name)
+                try await service.uninstallHooks(agent)
             }
             agents = try await service.agents()
         } catch {
             hookError = "\(agent.agent): \(error.localizedDescription)"
         }
-        hookChangesInFlight.remove(name)
+        hookChangesInFlight.remove(agent.id)
     }
 
     // MARK: Investigation

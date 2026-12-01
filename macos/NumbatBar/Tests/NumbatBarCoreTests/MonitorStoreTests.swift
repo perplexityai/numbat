@@ -15,11 +15,11 @@ final class FakeService: NumbatService, @unchecked Sendable {
     }
     func agents() async throws -> [AgentStatus] { agentList }
     func timeline(artifactPath: String) async throws -> Timeline { timelineResult }
-    func installHooks(agent: String) async throws {
-        hookCalls.append("install \(agent)")
-        agentList = agentList.map { var a = $0; if a.cliName == agent { a.wired = "yes" }; return a }
+    func installHooks(_ agent: AgentStatus) async throws {
+        hookCalls.append("install \(agent.agent)")
+        agentList = agentList.map { var a = $0; if a.id == agent.id { a.wired = "yes" }; return a }
     }
-    func uninstallHooks(agent: String) async throws { hookCalls.append("uninstall \(agent)") }
+    func uninstallHooks(_ agent: AgentStatus) async throws { hookCalls.append("uninstall \(agent.agent)") }
     func version() async throws -> String { "test" }
 }
 
@@ -36,9 +36,56 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
     let notifier = RecordingNotifier()
     let prefs = Preferences(defaults: makeDefaults())
 
-    func makeStore() -> MonitorStore {
+    func makeStore(liveTails: [RecordFileTail] = []) -> MonitorStore {
         let service = service
-        return MonitorStore(preferences: prefs, notifier: notifier) { _ in service }
+        return MonitorStore(preferences: prefs, notifier: notifier, liveTails: liveTails) { _ in service }
+    }
+
+    func liveFile(_ ids: [String]) throws -> String {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("live-\(UUID().uuidString).ndjson").path
+        try appendLive(ids, to: path)
+        return path
+    }
+
+    func appendLive(_ ids: [String], to path: String) throws {
+        let lines = ids.map { #"{"record_type":"finding","finding_id":"\#($0)","rule_id":"r","severity":"high","source_agent":"pi"}"# + "\n" }.joined()
+        if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        let handle = try #require(FileHandle(forWritingAtPath: path))
+        try handle.seekToEnd()
+        handle.write(Data(lines.utf8))
+        try handle.close()
+    }
+
+    @Test func liveHistoryIsShownButNotAnnounced() async throws {
+        let store = makeStore(liveTails: [RecordFileTail(path: try liveFile(["old"]), sourceAgentOverride: "omp")])
+        await store.pollLiveRecords()
+        #expect(store.findings.map(\.id) == ["old"])
+        #expect(store.findings.first?.sourceAgent == "omp")
+        #expect(store.newIDs.isEmpty)
+        #expect(await notifier.batches.isEmpty)
+    }
+
+    @Test func liveFindingsAfterLaunchAreAnnouncedImmediately() async throws {
+        let path = try liveFile([])
+        let store = makeStore(liveTails: [RecordFileTail(path: path)])
+        await store.pollLiveRecords()
+        try appendLive(["fresh"], to: path)
+        await store.pollLiveRecords()
+        #expect(store.newIDs == ["fresh"])
+        #expect(await notifier.batches == [["fresh"]])
+    }
+
+    @Test func scanReproducingALiveFindingDoesNotDuplicateOrReannounce() async throws {
+        let path = try liveFile([])
+        let store = makeStore(liveTails: [RecordFileTail(path: path)])
+        await store.refresh()
+        await store.pollLiveRecords()
+        try appendLive(["x"], to: path)
+        await store.pollLiveRecords()
+        service.scanResults = [.success([makeFinding("x", severity: .high)])]
+        await store.refresh()
+        #expect(store.findings.map(\.id) == ["x"])
+        #expect(await notifier.batches == [["x"]])
     }
 
     @Test func firstScanIsBaselineAndDoesNotNotify() async {
@@ -119,7 +166,7 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         let store = makeStore()
         await store.refresh()
         await store.setHooks(installed: true, agent: store.agents[0])
-        #expect(service.hookCalls == ["install codex"])
+        #expect(service.hookCalls == ["install Codex"])
         #expect(store.agents.first?.liveState == .wired)
         #expect(store.hookChangesInFlight.isEmpty)
     }
