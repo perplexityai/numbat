@@ -8,7 +8,7 @@ let package = Package(
         .executable(name: "NumbatBar", targets: ["NumbatBar"]),
     ],
     targets: [
-        .target(name: "NumbatBarCore"),
+        .target(name: "NumbatBarCore", resources: [.copy("Resources/rule-catalog.json")]),
         .executableTarget(
             name: "NumbatBar",
             dependencies: ["NumbatBarCore"]
