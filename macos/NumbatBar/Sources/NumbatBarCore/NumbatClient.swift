@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The numbat operations the menu bar needs. A protocol so the store can be tested without the CLI.
 public protocol NumbatService: Sendable {
@@ -62,6 +63,9 @@ public struct NumbatClient: NumbatService {
 
     /// Scans numbat's default agent locations and, when present, omp's session store, concurrently.
     public func scan() async throws -> [Finding] {
+        let clock = ContinuousClock()
+        let start = clock.now
+        defer { Self.log.info("scan finished in \(clock.now - start)") }
         async let standard = run(["scan", "--emit", "findings"])
         async let ompScan: [Finding] = scanOmp()
         var findings = NDJSON.findings(in: try await standard.stdout)
@@ -73,22 +77,30 @@ public struct NumbatClient: NumbatService {
     private func scanOmp() async throws -> [Finding] {
         guard let omp else { return [] }
         guard let ompCache, let binaryPath else { return try await fullOmpScan(omp) }
+        let clock = ContinuousClock()
+        let start = clock.now
         let files = IncrementalScanCache.sessionFiles(under: omp.sessionsDir)
         let stamp = Self.binaryStamp(binaryPath)
-        switch await ompCache.plan(files: files, binaryStamp: stamp) {
+        let plan = await ompCache.plan(files: files, binaryStamp: stamp)
+        let listed = clock.now
+        switch plan {
         case .full:
             await ompCache.applyFull(try await fullOmpScan(omp), files: files, binaryStamp: stamp)
+            Self.log.info("omp full scan: \(files.count) files, listing \(listed - start), total \(clock.now - start)")
         case .partial(let changed, let removed):
             var rescanned: [Finding] = []
-            for start in stride(from: 0, to: changed.count, by: Self.pathBatchSize) {
-                let batch = changed[start..<min(start + Self.pathBatchSize, changed.count)]
+            for batchStart in stride(from: 0, to: changed.count, by: Self.pathBatchSize) {
+                let batch = changed[batchStart..<min(batchStart + Self.pathBatchSize, changed.count)]
                 let args = ["scan", "--emit", "findings"] + batch.flatMap { ["--path", $0] }
                 rescanned += NDJSON.findings(in: try await run(args, environment: omp.environment).stdout)
             }
             await ompCache.applyPartial(omp.relabel(rescanned), changed: changed, removed: removed, files: files)
+            Self.log.info("omp incremental scan: \(changed.count) changed, \(removed.count) removed of \(files.count), listing \(listed - start), total \(clock.now - start)")
         }
         return await ompCache.findings
     }
+
+    static let log = Logger(subsystem: "ai.perplexity.numbat.bar", category: "scan")
 
     private func fullOmpScan(_ omp: OmpInstall) async throws -> [Finding] {
         let result = try await run(["scan", "--agent", "pi", "--emit", "findings"], environment: omp.environment)
