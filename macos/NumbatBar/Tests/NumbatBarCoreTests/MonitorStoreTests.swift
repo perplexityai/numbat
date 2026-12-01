@@ -88,6 +88,24 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         #expect(await notifier.batches == [["x"]])
     }
 
+    @Test func ompHistoryAppearingLaterIsBaselineNotNews() async {
+        let service = service
+        service.scanResults = [.success([makeFinding("a")])]
+        await MonitorStore(preferences: prefs, notifier: notifier) { _ in service }.refresh()
+
+        // omp gets installed: its first scan brings old history plus a new standard finding.
+        service.scanResults = [
+            .success([makeFinding("a"), makeFinding("old-omp", severity: .critical, agent: "omp"), makeFinding("b", severity: .high)]),
+            .success([makeFinding("a"), makeFinding("old-omp", agent: "omp"), makeFinding("b"), makeFinding("new-omp", severity: .high, agent: "omp")]),
+        ]
+        let withOmp = MonitorStore(preferences: prefs, notifier: notifier, scansOmp: true) { _ in service }
+        await withOmp.refresh()
+        #expect(withOmp.newIDs == ["b"])
+        await withOmp.refresh()
+        #expect(withOmp.newIDs == ["b", "new-omp"])
+        #expect(await notifier.batches == [["b"], ["new-omp"]])
+    }
+
     @Test func firstScanIsBaselineAndDoesNotNotify() async {
         service.scanResults = [.success([makeFinding("a", severity: .critical)])]
         let store = makeStore()
@@ -95,7 +113,7 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         #expect(store.findings.count == 1)
         #expect(store.newIDs.isEmpty)
         #expect(await notifier.batches.isEmpty)
-        #expect(prefs.hasCompletedFirstScan)
+        #expect(prefs.baselinedSources == ["standard"])
     }
 
     @Test func laterScansNotifyNewFindingsAtOrAboveThreshold() async {

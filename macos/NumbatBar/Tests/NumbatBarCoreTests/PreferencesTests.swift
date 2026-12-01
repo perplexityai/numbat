@@ -16,7 +16,7 @@ func makeDefaults() -> UserDefaults {
         #expect(prefs.scanIntervalMinutes == 15)
         #expect(prefs.notifyThreshold == .medium)
         #expect(prefs.acknowledgedIDs.isEmpty)
-        #expect(!prefs.hasCompletedFirstScan)
+        #expect(prefs.baselinedSources.isEmpty)
     }
 
     @Test func notificationsCanBeTurnedOffAndPersist() {

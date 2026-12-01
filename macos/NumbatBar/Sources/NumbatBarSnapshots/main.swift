@@ -69,6 +69,7 @@ nonisolated(unsafe) let scenarios: [Scenario] = [
         await scanned()(service, store)
         store.acknowledgeAll()
     }, view: popover()),
+    Scenario("13-alerts-blocked", setup: scanned(), view: { AnyView(PopoverView(store: $0, notificationStatus: .denied)) }),
     Scenario("12-settings", setup: scanned(), view: { store in
         AnyView(SettingsView(store: store, notifier: UserNotifier(), resolveBinary: { "/Applications/NumbatBar.app/Contents/Resources/numbat" }))
     }),
@@ -118,7 +119,7 @@ func run() async throws {
         for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             let defaults = UserDefaults(suiteName: "numbatbar.snapshots.\(UUID().uuidString)")!
             let prefs = Preferences(defaults: defaults)
-            prefs.hasCompletedFirstScan = true
+            prefs.baselinedSources = ["standard", "omp"]
             let service = FixtureService()
             let store = MonitorStore(preferences: prefs) { _ in service }
             await scenario.setup(service, store)

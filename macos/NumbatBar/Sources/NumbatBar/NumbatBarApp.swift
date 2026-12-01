@@ -16,7 +16,7 @@ final class AppModel {
         if omp != nil {
             tails.append(RecordFileTail(path: LiveRecordFiles.omp(), sourceAgentOverride: OmpInstall.sourceAgent))
         }
-        store = MonitorStore(preferences: preferences, notifier: notifier, liveTails: tails) { prefs in
+        store = MonitorStore(preferences: preferences, notifier: notifier, scansOmp: omp != nil, liveTails: tails) { prefs in
             NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath), omp: omp)
         }
         if preferences.notifyThreshold != nil { notifier.requestAuthorization() }
@@ -34,7 +34,7 @@ struct NumbatBarApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            PopoverView(store: model.store)
+            PopoverView(store: model.store, notifier: model.notifier)
         } label: {
             MenuBarLabel(store: model.store)
         }

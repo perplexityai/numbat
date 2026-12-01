@@ -10,7 +10,7 @@ public final class Preferences: @unchecked Sendable {
         static let notifyThreshold = "notifyThreshold"
         static let acknowledged = "acknowledgedFindingIDs"
         static let seen = "seenFindingIDs"
-        static let hasCompletedFirstScan = "hasCompletedFirstScan"
+        static let baselinedSources = "baselinedScanSources"
     }
 
     public static let scanIntervalChoices = [5, 15, 30, 60]
@@ -53,8 +53,9 @@ public final class Preferences: @unchecked Sendable {
         set { defaults.set(newValue.sorted(), forKey: Key.seen) }
     }
 
-    public var hasCompletedFirstScan: Bool {
-        get { defaults.bool(forKey: Key.hasCompletedFirstScan) }
-        set { defaults.set(newValue, forKey: Key.hasCompletedFirstScan) }
+    /// Scan sources (`standard`, `omp`) whose existing history has been recorded as already seen.
+    public var baselinedSources: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.baselinedSources) ?? []) }
+        set { defaults.set(newValue.sorted(), forKey: Key.baselinedSources) }
     }
 }

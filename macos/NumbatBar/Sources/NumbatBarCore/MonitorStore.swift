@@ -32,6 +32,8 @@ public final class MonitorStore {
     private var hasReadLiveHistory = false
 
     public let preferences: Preferences
+    /// Sources each scan covers (`standard`, plus `omp` when detected).
+    private let scanSources: Set<String>
     private let makeService: @Sendable (Preferences) -> NumbatService
     private let notifier: FindingNotifier?
     private let now: @Sendable () -> Date
@@ -41,12 +43,14 @@ public final class MonitorStore {
     public init(
         preferences: Preferences,
         notifier: FindingNotifier? = nil,
+        scansOmp: Bool = false,
         liveTails: [RecordFileTail] = [],
         now: @escaping @Sendable () -> Date = Date.init,
         makeService: @escaping @Sendable (Preferences) -> NumbatService
     ) {
         self.preferences = preferences
         self.notifier = notifier
+        self.scanSources = scansOmp ? ["standard", "omp"] : ["standard"]
         self.liveTails = liveTails
         self.now = now
         self.makeService = makeService
@@ -94,13 +98,18 @@ public final class MonitorStore {
         await agentsTask.value
     }
 
+    /// Scan sources whose history has been absorbed. A source scanned for the first time (first
+    /// launch, or omp appearing later) is a baseline: its findings are recorded, not announced.
+    static func scanSource(of finding: Finding) -> String {
+        finding.sourceAgent == OmpInstall.sourceAgent ? "omp" : "standard"
+    }
+
     private func recordNewFindings(_ scanned: [Finding]) async {
         let seen = preferences.seenIDs
-        let fresh = scanned.filter { !seen.contains($0.id) }
-        let isBaseline = !preferences.hasCompletedFirstScan
+        let baselined = preferences.baselinedSources
+        let fresh = scanned.filter { !seen.contains($0.id) && baselined.contains(Self.scanSource(of: $0)) }
         preferences.seenIDs = seen.union(scanned.map(\.id))
-        preferences.hasCompletedFirstScan = true
-        guard !isBaseline else { return }
+        preferences.baselinedSources = baselined.union(scanSources)
         await announce(fresh)
     }
 
