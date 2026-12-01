@@ -4,12 +4,26 @@ import os
 
 /// The numbat operations the menu bar needs. A protocol so the store can be tested without the CLI.
 public protocol NumbatService: Sendable {
-    func scan() async throws -> [Finding]
+    func scan() async throws -> ScanResult
     func agents() async throws -> [AgentStatus]
     func timeline(artifactPath: String) async throws -> Timeline
     func installHooks(_ agent: AgentStatus) async throws
     func uninstallHooks(_ agent: AgentStatus) async throws
     func version() async throws -> String
+}
+
+/// One scan's findings plus problems that did not stop it (e.g. omp unreadable).
+public struct ScanResult: Sendable {
+    public var findings: [Finding]
+    public var warnings: [String]
+    /// Scan sources (`omp`) that failed; their history must not be marked as baselined.
+    public var failedSources: Set<String>
+
+    public init(findings: [Finding], warnings: [String] = [], failedSources: Set<String> = []) {
+        self.findings = findings
+        self.warnings = warnings
+        self.failedSources = failedSources
+    }
 }
 
 public enum NumbatClientError: Error, LocalizedError, Equatable {
@@ -63,16 +77,31 @@ public struct NumbatClient: NumbatService {
     }
 
     /// Scans numbat's default agent locations and, when present, omp's session store, concurrently.
-    public func scan() async throws -> [Finding] {
+    /// The default scan failing fails the whole scan; an omp failure only adds a warning, so one
+    /// unreadable omp session never hides every other agent's findings.
+    public func scan() async throws -> ScanResult {
         let clock = ContinuousClock()
         let start = clock.now
         defer { Self.log.info("scan finished in \(clock.now - start, privacy: .public)") }
         async let standard = run(["scan", "--emit", "findings"])
-        async let ompScan: [Finding] = scanOmp()
+        async let ompScan = Result { try await scanOmp() }
         var findings = NDJSON.findings(in: try await standard.stdout)
+        var warnings: [String] = []
+        var failedSources: Set<String> = []
+        let ompFindings: [Finding]
+        switch await ompScan {
+        case .success(let scanned):
+            ompFindings = scanned
+        case .failure(let error):
+            Self.log.error("omp scan failed: \(error.localizedDescription, privacy: .public)")
+            warnings.append("omp sessions could not be scanned: \(error.localizedDescription)")
+            failedSources.insert("omp")
+            // Keep the last good omp results rather than dropping them.
+            ompFindings = await ompCache?.findings ?? []
+        }
         let known = Set(findings.map(\.id))
-        findings += try await ompScan.filter { !known.contains($0.id) }
-        return findings
+        findings += ompFindings.filter { !known.contains($0.id) }
+        return ScanResult(findings: findings, warnings: warnings, failedSources: failedSources)
     }
 
     private func scanOmp() async throws -> [Finding] {

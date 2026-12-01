@@ -41,7 +41,7 @@ import Testing
     }
 
     @Test func scanRequestsFindingsAndIgnoresStderr() async throws {
-        let findings = try await NumbatClient(binaryPath: stub).scan()
+        let findings = try await NumbatClient(binaryPath: stub).scan().findings
         #expect(findings.map(\.severity) == [.high])
         #expect(try argv() == ["scan --emit findings"])
     }
@@ -87,7 +87,7 @@ import Testing
     let omp = OmpInstall(agentDir: "/h/.omp/agent")
 
     @Test func ompScanRunsPiAgainstOmpDirAndRelabels() async throws {
-        let findings = try await NumbatClient(binaryPath: stub, omp: omp).scan()
+        let findings = try await NumbatClient(binaryPath: stub, omp: omp).scan().findings
         #expect(findings.map(\.id) == ["f1", "f2"])
         #expect(findings.map(\.sourceAgent) == [nil, "omp"])
         #expect(try Set(argv()) == ["scan --emit findings", "[pi-dir=/h/.omp/agent] scan --agent pi --emit findings"])
@@ -114,6 +114,25 @@ import Testing
             "[pi-dir=/h/.omp/agent] timeline --path /h/.omp/agent/sessions/x.jsonl --format json",
             "timeline --path /h/.pi/agent/sessions/x.jsonl --format json",
         ])
+    }
+
+    @Test func ompFailureKeepsStandardFindingsAndCachedOmpOnes() async throws {
+        let cache = IncrementalScanCache()
+        var cached = makeFinding("cached-omp", agent: "omp")
+        cached.evidence = [EvidenceRef(localPath: "/h/.omp/agent/sessions/x.jsonl")]
+        await cache.applyFull([cached], files: [:], binaryStamp: "irrelevant")
+        // The cache stamp never matches the stub binary, so the omp side runs a full scan; make it fail.
+        let failing = dir.appendingPathComponent("failing-numbat").path
+        let script = """
+        #!/bin/sh
+        if [ -n "$PI_CODING_AGENT_DIR" ]; then echo 'corrupt session' >&2; exit 1; fi
+        echo '{"record_type":"finding","finding_id":"std","rule_id":"r","severity":"high"}'
+        """
+        FileManager.default.createFile(atPath: failing, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
+        let result = try await NumbatClient(binaryPath: failing, omp: omp, ompCache: cache).scan()
+        #expect(result.findings.map(\.id) == ["std", "cached-omp"])
+        #expect(result.failedSources == ["omp"])
+        #expect(result.warnings.first?.contains("corrupt session") == true)
     }
 
     @Test func missingBinaryThrows() async {
