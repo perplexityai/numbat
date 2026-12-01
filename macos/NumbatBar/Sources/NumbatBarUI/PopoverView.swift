@@ -5,6 +5,7 @@ import SwiftUI
 public struct PopoverView: View {
     let store: MonitorStore
     private let notifier: UserNotifier?
+    private let onPopOut: ((Finding) -> Void)?
     private let expandedGroups: Set<String>
     private let coverageExpanded: Bool
 
@@ -19,6 +20,7 @@ public struct PopoverView: View {
     public init(
         store: MonitorStore,
         notifier: UserNotifier? = nil,
+        onPopOut: ((Finding) -> Void)? = nil,
         selected: Finding? = nil,
         filter: Severity? = nil,
         agentFilter: String? = nil,
@@ -28,6 +30,7 @@ public struct PopoverView: View {
     ) {
         self.store = store
         self.notifier = notifier
+        self.onPopOut = onPopOut
         self.expandedGroups = expandedGroups
         self.coverageExpanded = coverageExpanded
         _selected = State(initialValue: selected)
@@ -39,9 +42,12 @@ public struct PopoverView: View {
     public var body: some View {
         Group {
             if let selected {
-                FindingDetailView(finding: selected, store: store) {
-                    withAnimation(.easeOut(duration: 0.15)) { self.selected = nil }
-                }
+                FindingDetailView(
+                    finding: selected,
+                    store: store,
+                    onBack: { withAnimation(.easeOut(duration: 0.15)) { self.selected = nil } },
+                    onPopOut: onPopOut.map { open in { open(selected) } }
+                )
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
                 overview

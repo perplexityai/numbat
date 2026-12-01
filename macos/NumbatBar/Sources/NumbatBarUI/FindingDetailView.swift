@@ -7,9 +7,18 @@ import SwiftUI
 struct FindingDetailView: View {
     let finding: Finding
     let store: MonitorStore
+    /// Popover: goes back to the list. Standalone window: closes it.
     let onBack: () -> Void
+    /// Opens the finding in its own window, when the host supports it.
+    var onPopOut: (() -> Void)?
+    /// True inside the standalone window, where "back" means close.
+    var isStandalone = false
 
     @State private var timeline: TimelineLoad = .loading
+    @State private var showFullCommand = false
+
+    /// Commands longer than this collapse so the rationale and session stay in view.
+    private static let collapsedCommandLines = 6
 
     enum TimelineLoad {
         case loading
@@ -21,12 +30,24 @@ struct FindingDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: onBack) {
-                Label("Findings", systemImage: "chevron.left")
-                    .font(.callout)
+            HStack {
+                Button(action: onBack) {
+                    if isStandalone {
+                        Text("Close").font(.callout)
+                    } else {
+                        Label("Findings", systemImage: "chevron.left").font(.callout)
+                    }
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                if let onPopOut {
+                    Button(action: onPopOut) {
+                        Image(systemName: "macwindow.on.rectangle")
+                    }
+                    .help("Open in a window that stays open while you investigate")
+                }
             }
             .buttonStyle(.borderless)
-            .keyboardShortcut(.cancelAction)
             .padding(.bottom, 10)
 
             ScrollView {
@@ -40,12 +61,21 @@ struct FindingDetailView: View {
                     }
                     if let command = finding.observedCommand {
                         section("Command") {
-                            Text(command)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .padding(6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(command)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(showFullCommand ? nil : Self.collapsedCommandLines)
+                                    .textSelection(.enabled)
+                                    .padding(6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                                // ~55 monospaced caption characters fit on a line at this width.
+                                if command.count > Self.collapsedCommandLines * 55 || command.split(separator: "\n").count > Self.collapsedCommandLines {
+                                    Button(showFullCommand ? "Show less" : "Show full command") { showFullCommand.toggle() }
+                                        .buttonStyle(.link)
+                                        .font(.caption)
+                                }
+                            }
                         }
                     }
                     section("What the agent did") { timelineContent }
