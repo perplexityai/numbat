@@ -20,6 +20,7 @@ public struct SettingsView: View {
     @State private var detectedPath: String?
     @State private var version: String?
     @State private var notificationStatus: UserNotifier.Status?
+    @State private var terminal: TerminalApp = .terminal
 
     public var body: some View {
         Form {
@@ -72,6 +73,15 @@ public struct SettingsView: View {
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
             }
+
+            Section("omp") {
+                Picker("Resume sessions in", selection: $terminal) {
+                    ForEach(TerminalLauncher.installed, id: \.self) { app in
+                        Text(app.displayName).tag(app)
+                    }
+                }
+                .onChange(of: terminal) { _, value in store.preferences.resumeTerminal = value }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440)
@@ -94,6 +104,7 @@ public struct SettingsView: View {
         interval = prefs.scanIntervalMinutes
         threshold = prefs.notifyThreshold
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        terminal = TerminalLauncher.resolved(prefs)
         refreshDetection()
     }
 

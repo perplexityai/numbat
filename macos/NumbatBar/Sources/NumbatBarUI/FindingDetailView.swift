@@ -187,13 +187,11 @@ struct FindingDetailView: View {
         HStack {
             if let command = resumeCommand {
                 Button {
-                    if let url = try? ResumeCommand.writeCommandFile(command) {
-                        NSWorkspace.shared.open(url)
-                    }
+                    try? TerminalLauncher.run(command, preferences: store.preferences)
                 } label: {
                     Label("Resume in omp", systemImage: "terminal")
                 }
-                .help(command)
+                .help("Opens in \(TerminalLauncher.resolved(store.preferences).displayName): \(command)")
             }
             if store.isAcknowledged(finding) {
                 Spacer()
