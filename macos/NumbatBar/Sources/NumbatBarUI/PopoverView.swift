@@ -2,15 +2,32 @@ import AppKit
 import NumbatBarCore
 import SwiftUI
 
-struct PopoverView: View {
+public struct PopoverView: View {
     let store: MonitorStore
+    private let expandedGroups: Set<String>
+    private let coverageExpanded: Bool
 
     @State private var selected: Finding?
     @State private var filter: Severity?
     @State private var showReviewed = false
     @Environment(\.openSettings) private var openSettings
 
-    var body: some View {
+    /// The optional arguments seed view state so every screen can be rendered directly (see NumbatBarSnapshots).
+    public init(
+        store: MonitorStore,
+        selected: Finding? = nil,
+        filter: Severity? = nil,
+        expandedGroups: Set<String> = [],
+        coverageExpanded: Bool = false
+    ) {
+        self.store = store
+        self.expandedGroups = expandedGroups
+        self.coverageExpanded = coverageExpanded
+        _selected = State(initialValue: selected)
+        _filter = State(initialValue: filter)
+    }
+
+    public var body: some View {
         Group {
             if let selected {
                 FindingDetailView(finding: selected, store: store) {
@@ -23,8 +40,9 @@ struct PopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 380)
-        .frame(minHeight: 220, maxHeight: 560)
+        // MenuBarExtra windows do not re-anchor when they resize, so the popover keeps one size;
+        // the findings list absorbs the space other sections take.
+        .frame(width: 380, height: 540)
     }
 
     private var overview: some View {
@@ -38,7 +56,7 @@ struct PopoverView: View {
             }
             content
             Divider()
-            CoverageView(store: store)
+            CoverageView(store: store, isExpanded: coverageExpanded)
             Divider()
             footer
         }
@@ -54,17 +72,25 @@ struct PopoverView: View {
     private var content: some View {
         let findings = visibleFindings
         if findings.isEmpty {
-            EmptyState(hasScanned: store.lastScanAt != nil, isFiltered: filter != nil, reviewedCount: store.acknowledgedIDs.count)
+            EmptyState(
+                hasScanned: store.lastScanAt != nil,
+                isScanning: store.isScanning,
+                failed: store.errorMessage != nil,
+                isFiltered: filter != nil,
+                reviewedCount: store.acknowledgedIDs.count
+            )
+                .frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 FindingListView(
                     groups: FindingSummary.groups(findings),
                     newIDs: store.newIDs,
+                    expanded: expandedGroups,
                     onSelect: { finding in withAnimation(.easeOut(duration: 0.15)) { selected = finding } },
                     onAcknowledge: { store.acknowledge($0) }
                 )
             }
-            .frame(maxHeight: 320)
+            .frame(maxHeight: .infinity)
         }
     }
 
@@ -99,12 +125,14 @@ struct PopoverView: View {
 
 private struct EmptyState: View {
     let hasScanned: Bool
+    let isScanning: Bool
+    let failed: Bool
     let isFiltered: Bool
     let reviewedCount: Int
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: hasScanned ? "checkmark.shield" : "shield")
+            Image(systemName: symbol)
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(.secondary)
             Text(title)
@@ -114,18 +142,30 @@ private struct EmptyState: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .frame(maxWidth: 260)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 20)
     }
 
+    private var symbol: String {
+        if hasScanned { return "checkmark.shield" }
+        return failed ? "xmark.shield" : "shield"
+    }
+
     private var title: String {
-        if !hasScanned { return "Waiting for the first scan" }
+        if !hasScanned {
+            if isScanning { return "Reading your agent history" }
+            return failed ? "No scan has completed" : "Waiting for the first scan"
+        }
         return isFiltered ? "Nothing at this severity" : "No agent activity needs review"
     }
 
     private var detail: String? {
+        if !hasScanned, isScanning {
+            return "The first scan reads every saved session and can take a few minutes with a large history."
+        }
         guard hasScanned, !isFiltered, reviewedCount > 0 else { return nil }
         return "\(reviewedCount) reviewed finding\(reviewedCount == 1 ? "" : "s") hidden"
     }

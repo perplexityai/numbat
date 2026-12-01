@@ -2,9 +2,16 @@ import NumbatBarCore
 import ServiceManagement
 import SwiftUI
 
-struct SettingsView: View {
+public struct SettingsView: View {
     let store: MonitorStore
-    let appModel: AppModel
+    let notifier: UserNotifier
+    let resolveBinary: () -> String?
+
+    public init(store: MonitorStore, notifier: UserNotifier, resolveBinary: @escaping () -> String?) {
+        self.store = store
+        self.notifier = notifier
+        self.resolveBinary = resolveBinary
+    }
 
     @State private var binaryPath = ""
     @State private var interval = 15
@@ -13,10 +20,10 @@ struct SettingsView: View {
     @State private var detectedPath: String?
     @State private var version: String?
 
-    var body: some View {
+    public var body: some View {
         Form {
             Section {
-                TextField("numbat binary", text: $binaryPath, prompt: Text(detectedPath ?? "Auto-detect"))
+                TextField("numbat binary", text: $binaryPath, prompt: Text("Auto-detect"))
                     .onSubmit(applyBinaryPath)
                 HStack {
                     Text(statusText)
@@ -49,7 +56,7 @@ struct SettingsView: View {
                 }
                 .onChange(of: threshold) { _, value in
                     store.preferences.notifyThreshold = value
-                    if value != nil { appModel.notifier.requestAuthorization() }
+                    if value != nil { notifier.requestAuthorization() }
                 }
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
@@ -76,7 +83,7 @@ struct SettingsView: View {
     }
 
     private func refreshDetection() {
-        detectedPath = appModel.resolvedBinaryPath()
+        detectedPath = resolveBinary()
         version = nil
         let client = NumbatClient(binaryPath: detectedPath)
         Task { version = try? await client.version() }

@@ -3,17 +3,19 @@ import NumbatBarCore
 import UserNotifications
 
 /// Posts one banner per scan, summarizing every new finding that crossed the threshold.
-final class UserNotifier: FindingNotifier, @unchecked Sendable {
+public final class UserNotifier: FindingNotifier, @unchecked Sendable {
+    public init() {}
+
     private var center: UNUserNotificationCenter? {
         // UNUserNotificationCenter traps outside an app bundle (e.g. `swift run`).
         Bundle.main.bundleIdentifier == nil ? nil : .current()
     }
 
-    func requestAuthorization() {
+    public func requestAuthorization() {
         center?.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func notify(_ findings: [Finding]) async {
+    public func notify(_ findings: [Finding]) async {
         guard let center, let worst = findings.max(by: { $0.severity < $1.severity }) else { return }
         let content = UNMutableNotificationContent()
         if findings.count == 1 {

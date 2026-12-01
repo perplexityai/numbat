@@ -6,12 +6,18 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "NumbatBar", targets: ["NumbatBar"]),
+        .executable(name: "NumbatBarSnapshots", targets: ["NumbatBarSnapshots"]),
     ],
     targets: [
         .target(name: "NumbatBarCore", resources: [.copy("Resources/rule-catalog.json")]),
+        .target(name: "NumbatBarUI", dependencies: ["NumbatBarCore"]),
         .executableTarget(
             name: "NumbatBar",
-            dependencies: ["NumbatBarCore"]
+            dependencies: ["NumbatBarCore", "NumbatBarUI"]
+        ),
+        .executableTarget(
+            name: "NumbatBarSnapshots",
+            dependencies: ["NumbatBarCore", "NumbatBarUI"]
         ),
         .testTarget(
             name: "NumbatBarCoreTests",

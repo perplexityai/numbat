@@ -1,4 +1,5 @@
 import NumbatBarCore
+import NumbatBarUI
 import SwiftUI
 
 /// Owns long-lived services shared by the menu bar popover and the Settings window.
@@ -10,8 +11,13 @@ final class AppModel {
     init() {
         let preferences = Preferences()
         let locator = NumbatLocator()
-        store = MonitorStore(preferences: preferences, notifier: notifier) { prefs in
-            NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath))
+        let omp = OmpInstall.detect()
+        var tails = [RecordFileTail(path: LiveRecordFiles.standard())]
+        if omp != nil {
+            tails.append(RecordFileTail(path: LiveRecordFiles.omp(), sourceAgentOverride: OmpInstall.sourceAgent))
+        }
+        store = MonitorStore(preferences: preferences, notifier: notifier, liveTails: tails) { prefs in
+            NumbatClient(binaryPath: locator.locate(override: prefs.binaryPath), omp: omp)
         }
         if preferences.notifyThreshold != nil { notifier.requestAuthorization() }
         store.startScheduling()
@@ -35,7 +41,7 @@ struct NumbatBarApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(store: model.store, appModel: model)
+            SettingsView(store: model.store, notifier: model.notifier, resolveBinary: model.resolvedBinaryPath)
         }
     }
 }

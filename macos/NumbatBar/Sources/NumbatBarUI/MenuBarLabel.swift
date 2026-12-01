@@ -2,10 +2,12 @@ import NumbatBarCore
 import SwiftUI
 
 /// The status item: a template shield when quiet, a tinted shield plus count when something needs review.
-struct MenuBarLabel: View {
+public struct MenuBarLabel: View {
     let store: MonitorStore
 
-    var body: some View {
+    public init(store: MonitorStore) { self.store = store }
+
+    public var body: some View {
         let summary = store.summary
         let alerting = (summary.highest ?? .info) >= .medium
         HStack(spacing: 3) {
@@ -13,7 +15,7 @@ struct MenuBarLabel: View {
                 .symbolRenderingMode(alerting ? .palette : .monochrome)
                 .foregroundStyle(alerting ? (summary.highest ?? .info).color : .primary, .primary)
             if alerting {
-                Text("\(summary.total)")
+                Text("\(summary.count(atLeast: .medium))")
                     .monospacedDigit()
             }
         }

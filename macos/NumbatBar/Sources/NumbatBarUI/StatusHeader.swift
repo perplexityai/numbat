@@ -43,7 +43,7 @@ struct StatusHeader: View {
 
     private var subtitle: String {
         if store.isScanning, store.lastScanAt != nil { return "Scanning…" }
-        guard let last = store.lastScanAt else { return "First scan reads every saved agent session" }
+        guard let last = store.lastScanAt else { return store.isScanning ? "In progress" : "Scans run in the background" }
         return "Scanned \(RelativeTime.string(last))"
     }
 }

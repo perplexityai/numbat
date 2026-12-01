@@ -38,6 +38,16 @@ struct FindingDetailView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    if let command = finding.observedCommand {
+                        section("Command") {
+                            Text(command)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
                     section("What the agent did") { timelineContent }
                     if let evidence = finding.evidence.first, let path = evidence.localPath {
                         section("Evidence") { evidenceRow(path: path, line: evidence.line) }
@@ -45,6 +55,7 @@ struct FindingDetailView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxHeight: .infinity)
 
             Divider().padding(.vertical, 8)
             footer
@@ -161,7 +172,7 @@ struct FindingDetailView: View {
             if let session = try await store.timeline(for: finding) {
                 timeline = .loaded(session)
             } else {
-                timeline = .unavailable("No session file recorded for this finding.")
+                timeline = .unavailable("Captured live by a hook; the session appears here after the next scan.")
             }
         } catch {
             timeline = .unavailable("Could not reconstruct the session: \(error.localizedDescription)")
@@ -175,10 +186,10 @@ struct TimelineEventRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(event.eventType)
+            Text(DisplayNames.eventType(event.eventType))
                 .font(.caption2.monospaced())
                 .foregroundStyle(isCited ? Color.primary : .secondary)
-                .frame(width: 98, alignment: .leading)
+                .frame(width: 64, alignment: .leading)
                 .lineLimit(1)
             Text(event.detail.isEmpty ? "–" : event.detail)
                 .font(.caption.monospaced())

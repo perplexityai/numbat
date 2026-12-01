@@ -8,7 +8,15 @@ struct FindingListView: View {
     let onSelect: (Finding) -> Void
     let onAcknowledge: ([String]) -> Void
 
-    @State private var expanded: Set<String> = []
+    @State private var expanded: Set<String>
+
+    init(groups: [RuleGroup], newIDs: Set<String>, expanded: Set<String> = [], onSelect: @escaping (Finding) -> Void, onAcknowledge: @escaping ([String]) -> Void) {
+        self.groups = groups
+        self.newIDs = newIDs
+        self.onSelect = onSelect
+        self.onAcknowledge = onAcknowledge
+        _expanded = State(initialValue: expanded)
+    }
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 2) {
