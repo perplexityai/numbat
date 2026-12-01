@@ -239,6 +239,27 @@ public final class MonitorStore {
         hookChangesInFlight.remove(agent.id)
     }
 
+    /// Reinstalls every wired agent's hooks so they call the stable CLI copy. Hooks installed by
+    /// an earlier build (or from a CLI inside the app bundle) break silently when that binary moves.
+    public func repairHooks() async {
+        let wired = agents.filter { $0.liveState == .wired && $0.cliName != nil }
+        guard !wired.isEmpty else { return }
+        hookChangesInFlight.formUnion(wired.map(\.id))
+        hookError = nil
+        let service = makeService(preferences)
+        var failures: [String] = []
+        for agent in wired {
+            do {
+                try await service.installHooks(agent)
+            } catch {
+                failures.append("\(agent.agent): \(error.localizedDescription)")
+            }
+        }
+        if let list = try? await service.agents() { agents = list }
+        hookError = failures.isEmpty ? nil : failures.joined(separator: "\n")
+        hookChangesInFlight.subtract(wired.map(\.id))
+    }
+
     // MARK: Investigation
 
     /// The session timeline containing `finding`, read from its first evidence file.

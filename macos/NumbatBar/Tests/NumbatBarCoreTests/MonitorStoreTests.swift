@@ -218,6 +218,19 @@ struct ScanFailure: LocalizedError { var errorDescription: String? { "scan blew 
         #expect(await notifier.batches.isEmpty)
     }
 
+    @Test func repairReinstallsOnlyWiredAgents() async {
+        func row(_ name: String, wired: String) -> AgentStatus {
+            AgentStatus(agent: name, hook: "hooks", wired: wired, setupHint: "install: numbat hook install --agent \(name.lowercased())")
+        }
+        service.agentList = [row("Codex", wired: "yes"), row("Claude", wired: "no"), row("omp", wired: "yes")]
+        let store = makeStore()
+        await store.refresh()
+        await store.repairHooks()
+        #expect(service.hookCalls == ["install Codex", "install omp"])
+        #expect(store.hookChangesInFlight.isEmpty)
+        #expect(store.hookError == nil)
+    }
+
     @Test func installingHooksRefreshesAgents() async {
         service.agentList = [AgentStatus(agent: "Codex", hook: "hooks", wired: "no", setupHint: "install: numbat hook install --agent codex")]
         let store = makeStore()
