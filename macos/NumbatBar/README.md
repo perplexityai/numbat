@@ -27,6 +27,8 @@ The bundle includes a numbat CLI built from this checkout. To use an installed n
 - **Resume in omp** opens the flagged session (`omp --resume <session>`) in its project directory. It uses Ghostty when installed, otherwise Terminal; change this in Settings › omp.
 - If the omp scan fails, the other agents' findings and the last good omp results stay visible, and a warning says what went wrong.
 
+numbat reports "unhandled entry type" and "unhandled message role" diagnostics on omp sessions. These do not hide agent actions. omp adds `custom` and `custom_message` entries (advisor notes, todo state, memory recalls, image attachments) and `developer` and `custom` message roles. The only entry type that records tool activity, `custom/tool_execution_start`, duplicates tool calls already present in omp's assistant messages, which numbat's Pi parser does read. Checked against 40 recent sessions: 1,259 tool starts, none missing from the 1,337 parsed tool calls.
+
 ## Live records
 
 Hooks installed from the app write finding records to `~/.numbat/records.ndjson`, or to `omp-records.ndjson` for omp. The app tails both files every few seconds, so live findings appear and notify without waiting for the next scan.
