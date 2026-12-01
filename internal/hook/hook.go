@@ -1914,9 +1914,11 @@ func mapGeminiMCP(ev *model.Event, ctx map[string]any, post bool) {
 
 // openCodeToolFamily classifies an OpenCode built-in tool id into one of the
 // activity families numbat reasons about. OpenCode names its built-in tools with
-// short lowercase ids: the shell tool is "bash" (shell.ts ShellID.ToolID="bash"),
-// file reads are "read", file writes are "write"/"edit", a structured multi-file
-// edit is "apply_patch", and web egress is "webfetch"/"websearch". This vocabulary
+// short lowercase ids: the shell tool is "bash" in OpenCode 1.x (shell.ts
+// ShellID.ToolID="bash") and is reported as "shell" by OpenCode 2.x (#109,
+// same { command } input); file reads are "read", file writes are "write"/"edit",
+// a structured multi-file edit is "apply_patch", and web egress is
+// "webfetch"/"websearch". This vocabulary
 // is the same artifact-backed set the OpenCode at-rest extractor classifies on,
 // so a live tool.execute.before/after hook event and a storage record for the same
 // tool classify identically. An unrecognized id yields "" so the caller falls back to
@@ -1924,7 +1926,7 @@ func mapGeminiMCP(ev *model.Event, ctx map[string]any, post bool) {
 // tool) — the same narrow, no-generic-aliases approach as Codex/Copilot/Gemini.
 func openCodeToolFamily(name string) string {
 	switch name {
-	case "bash":
+	case "bash", "shell":
 		return "shell"
 	case "read":
 		return "read"

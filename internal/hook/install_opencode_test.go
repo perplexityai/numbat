@@ -68,7 +68,10 @@ func TestOpenCodeInstallWritesObserveOnlyPlugin(t *testing.T) {
 	if !strings.Contains(src, "detached") || !strings.Contains(src, "unref") {
 		t.Errorf("plugin must spawn detached + unref (fire-and-forget)")
 	}
-	for _, want := range []string{"SESSION_CONTEXT", "MAX_CONTEXTS", "MAX_ACTIVE_MESSAGES", `"chat.message"`, `"chat.params"`, `"message.updated"`, `"message.part.updated"`, `"message.removed"`, `forward("prompt-submit"`, `forward("assistant"`, "message_parts", "INCLUDE_REASONING", "part.time?.end", "!part.ignored", "modelProvider", "subAgent", "info.directory", "new Date().toISOString()"} {
+	// The prompt moment is wired through the V2 session.hook("prompt") domain and
+	// the working directory comes from ctx.location.directory (the V1
+	// "chat.message"/"chat.params" hooks no longer exist in OpenCode 2.x).
+	for _, want := range []string{"SESSION_CONTEXT", "MAX_CONTEXTS", "MAX_ACTIVE_MESSAGES", `ctx.session.hook("prompt"`, `ctx.tool.hook("execute.before"`, `ctx.tool.hook("execute.after"`, "ctx.event.subscribe(", "ctx.location.directory", `"message.updated"`, `"message.part.updated"`, `"message.removed"`, `forward("prompt-submit"`, `forward("assistant"`, "message_parts", "INCLUDE_REASONING", "part.time?.end", "!part.ignored", "modelProvider", "subAgent", "info.directory", "new Date().toISOString()"} {
 		if !strings.Contains(src, want) {
 			t.Errorf("plugin missing session context field %q", want)
 		}

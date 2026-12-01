@@ -561,9 +561,12 @@ func TestMapOpenCodeCallIDCorrelatesPreAndPost(t *testing.T) {
 	}
 }
 
-// TestOpenCodePluginForwardsLiveShapeKeys pins the OTHER half of the parity
-// contract: the generated plugin source must actually forward the keys the runtime
-// reads on the after-moment (tool, callID, args, metadata). Together with
+// TestOpenCodePluginForwardsLiveShapeKeys pins the installer side of the
+// installer/runtime contract: the generated OpenCode plugin must forward, under
+// the exact keys the runtime reads, every field the after-moment resolver
+// reads on the after-moment (tool, callID, args, metadata). OpenCode 2.x
+// renamed the SOURCES (call id `id`, tool input `input`, result `result`), so
+// the plugin maps them onto the unchanged wire keys. Together with
 // TestMapOpenCodeLiveShapeParity (which maps that exact shape) this catches drift
 // from either side — the installer can't stop emitting a key the runtime needs, and
 // the runtime test can't assert a shape the installer never emits.
@@ -571,15 +574,15 @@ func TestOpenCodePluginForwardsLiveShapeKeys(t *testing.T) {
 	src := openCodePluginSourceWithArgs("/usr/local/bin/numbat", nil)
 	for _, key := range []string{
 		"tool: input?.tool",
-		"callID: input?.callID",
-		"args: input?.args",
-		"metadata: output?.metadata",
+		"callID: input?.id",
+		"args: input?.input",
+		"metadata: result?.metadata",
 	} {
 		if !strings.Contains(src, key) {
 			t.Errorf("generated plugin missing live-shape forward %q:\n%s", key, src)
 		}
 	}
-	if !strings.Contains(src, "output: output?.output") {
+	if !strings.Contains(src, "output: result?.output") {
 		t.Error("generated plugin drops tool output")
 	}
 }
