@@ -11,6 +11,7 @@ public struct PopoverView: View {
     @State private var selected: Finding?
     @State private var filter: Severity?
     @State private var showReviewed = false
+    @State private var agentFilter: String?
     @State private var notificationStatus: UserNotifier.Status?
     @Environment(\.openSettings) private var openSettings
 
@@ -20,6 +21,7 @@ public struct PopoverView: View {
         notifier: UserNotifier? = nil,
         selected: Finding? = nil,
         filter: Severity? = nil,
+        agentFilter: String? = nil,
         expandedGroups: Set<String> = [],
         coverageExpanded: Bool = false,
         notificationStatus: UserNotifier.Status? = nil
@@ -30,6 +32,7 @@ public struct PopoverView: View {
         self.coverageExpanded = coverageExpanded
         _selected = State(initialValue: selected)
         _filter = State(initialValue: filter)
+        _agentFilter = State(initialValue: agentFilter)
         _notificationStatus = State(initialValue: notificationStatus)
     }
 
@@ -61,7 +64,8 @@ public struct PopoverView: View {
                 ErrorBanner(message: error) { openSettingsWindow() }
             }
             if !store.activeFindings.isEmpty || filter != nil {
-                SeverityFilterBar(summary: store.summary, selection: $filter)
+                SeverityFilterBar(summary: FindingSummary(findings: agentScoped(store.activeFindings)), selection: $filter)
+                agentMenu
             }
             content
             Divider()
@@ -82,9 +86,35 @@ public struct PopoverView: View {
     }
 
     private var visibleFindings: [Finding] {
-        let base = showReviewed ? store.findings : store.activeFindings
+        let base = agentScoped(showReviewed ? store.findings : store.activeFindings)
         guard let filter else { return base }
         return base.filter { $0.severity == filter }
+    }
+
+    private func agentScoped(_ findings: [Finding]) -> [Finding] {
+        guard let agentFilter else { return findings }
+        return findings.filter { DisplayNames.agent($0.sourceAgent) == agentFilter }
+    }
+
+    /// Shown only when findings span several agents.
+    @ViewBuilder
+    private var agentMenu: some View {
+        let counts = Dictionary(grouping: store.activeFindings, by: { DisplayNames.agent($0.sourceAgent) }).mapValues(\.count)
+        if counts.count > 1 || agentFilter != nil {
+            Menu {
+                Button("All agents") { agentFilter = nil }
+                Divider()
+                ForEach(counts.sorted { $0.value > $1.value }, id: \.key) { name, count in
+                    Button("\(name) (\(count))") { agentFilter = name }
+                }
+            } label: {
+                Text(agentFilter ?? "All agents")
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel("Filter by agent: \(agentFilter ?? "all")")
+        }
     }
 
     @ViewBuilder
