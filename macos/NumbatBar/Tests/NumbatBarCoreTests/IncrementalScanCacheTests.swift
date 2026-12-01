@@ -35,6 +35,25 @@ import Testing
         #expect(await cache.plan(files: ["/a": t0, "/b": t1], binaryStamp: "v1") == .partial(changed: [], removed: []))
     }
 
+    @Test func persistedCacheSurvivesRelaunchWithExactMtimes() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("cache-\(UUID().uuidString).json")
+        let fractional = Date(timeIntervalSince1970: 1_764_600_000.123456)
+        var f = finding("a1", file: "/a")
+        f.timestamp = Date(timeIntervalSince1970: 1_764_600_000.5)
+        await IncrementalScanCache(storeURL: url).applyFull([f], files: ["/a": fractional], binaryStamp: "v1")
+
+        let reloaded = IncrementalScanCache(storeURL: url)
+        #expect(await reloaded.plan(files: ["/a": fractional], binaryStamp: "v1") == .partial(changed: [], removed: []))
+        #expect(await reloaded.findings.map(\.id) == ["a1"])
+        #expect(await reloaded.findings.first?.timestamp == f.timestamp)
+    }
+
+    @Test func corruptStoreStartsEmpty() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("cache-\(UUID().uuidString).json")
+        try Data("not json".utf8).write(to: url)
+        #expect(await IncrementalScanCache(storeURL: url).plan(files: [:], binaryStamp: "v1") == .full)
+    }
+
     @Test func listsNestedJsonlFilesOnly() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sessions-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("proj/sub"), withIntermediateDirectories: true)

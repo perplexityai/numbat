@@ -16,8 +16,45 @@ public actor IncrementalScanCache {
     /// Findings whose evidence names no file; refreshed only by full scans.
     private var unattributed: [Finding] = []
     private var binaryStamp: String?
+    /// Where the cache persists between launches; nil keeps it in memory only.
+    private let storeURL: URL?
 
-    public init() {}
+    public init(storeURL: URL? = nil) {
+        self.storeURL = storeURL
+        guard let storeURL, let data = try? Data(contentsOf: storeURL),
+              let snapshot = try? NDJSON.makeDecoder().decode(Snapshot.self, from: data) else { return }
+        modified = snapshot.modified.mapValues { Date(timeIntervalSince1970: $0) }
+        findingsByFile = snapshot.findingsByFile
+        unattributed = snapshot.unattributed
+        binaryStamp = snapshot.binaryStamp
+    }
+
+    /// mtimes are stored as raw seconds so they round-trip exactly; an ISO string would drop
+    /// sub-second precision and make every file look changed after a relaunch.
+    private struct Snapshot: Codable {
+        var modified: [String: Double]
+        var findingsByFile: [String: [Finding]]
+        var unattributed: [Finding]
+        var binaryStamp: String?
+    }
+
+    private func persist() {
+        guard let storeURL else { return }
+        let snapshot = Snapshot(
+            modified: modified.mapValues(\.timeIntervalSince1970),
+            findingsByFile: findingsByFile,
+            unattributed: unattributed,
+            binaryStamp: binaryStamp
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date))
+        }
+        guard let data = try? encoder.encode(snapshot) else { return }
+        try? FileManager.default.createDirectory(at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: storeURL, options: .atomic)
+    }
 
     public func plan(files: [String: Date], binaryStamp: String) -> Plan {
         guard self.binaryStamp == binaryStamp else { return .full }
@@ -38,6 +75,7 @@ public actor IncrementalScanCache {
         }
         modified = files
         self.binaryStamp = binaryStamp
+        persist()
     }
 
     public func applyPartial(_ findings: [Finding], changed: [String], removed: [String], files: [String: Date]) {
@@ -46,6 +84,7 @@ public actor IncrementalScanCache {
             findingsByFile[finding.evidence.first?.localPath.map(Self.key) ?? "", default: []].append(finding)
         }
         modified = files
+        persist()
     }
 
     public var findings: [Finding] {
