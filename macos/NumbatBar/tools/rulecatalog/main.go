@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -26,12 +27,24 @@ type entry struct {
 }
 
 func main() {
+	out, err := render(rules.FS)
+	if err == nil {
+		_, err = os.Stdout.Write(out)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rulecatalog:", err)
+		os.Exit(1)
+	}
+}
+
+// render returns the catalog JSON for every rule YAML in fsys, sorted by id.
+func render(fsys fs.FS) ([]byte, error) {
 	var catalog []entry
-	err := fs.WalkDir(rules.FS, rules.Dir, func(path string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(fsys, rules.Dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".yaml") {
 			return err
 		}
-		raw, err := fs.ReadFile(rules.FS, path)
+		raw, err := fs.ReadFile(fsys, path)
 		if err != nil {
 			return err
 		}
@@ -44,14 +57,14 @@ func main() {
 		return nil
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "rulecatalog:", err)
-		os.Exit(1)
+		return nil, err
 	}
 	sort.Slice(catalog, func(i, j int) bool { return catalog[i].ID < catalog[j].ID })
-	enc := json.NewEncoder(os.Stdout)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(catalog); err != nil {
-		fmt.Fprintln(os.Stderr, "rulecatalog:", err)
-		os.Exit(1)
+		return nil, err
 	}
+	return buf.Bytes(), nil
 }
