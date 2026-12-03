@@ -132,6 +132,9 @@ func LoadSourcesFS(fsys fs.FS, dir string) ([]Source, error) {
 			return err
 		}
 		if d.IsDir() {
+			if p != dir && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if IsRuleTestFile(p) {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -619,5 +621,135 @@ func TestDuplicateIDNamesDistinctSameNameSources(t *testing.T) {
 	b := strconv.Quote(filepath.Join("testdata", "rules_samename_b", "source.yaml"))
 	if !strings.Contains(errb, a) || !strings.Contains(errb, b) {
 		t.Fatalf("duplicate error should name both source paths %q and %q: %q", a, b, errb)
+	}
+}
+
+func TestRulesDirSkipsHiddenDirectories(t *testing.T) {
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		testsFormat = `
+rule_id: %s
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		protectedID       = "local.protected_action"
+		nestedID          = "local.nested_action"
+		dotfileID         = "local.dotfile_action"
+		workflow          = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+		configMapRevision = "..2026_01_01"
+		dirPerm           = 0o755
+		filePerm          = 0o644
+	)
+	protectedRule := fmt.Sprintf(ruleFormat, protectedID)
+	protectedTests := fmt.Sprintf(testsFormat, protectedID)
+	cases := []struct {
+		name  string
+		root  string
+		files map[string]string
+		links map[string]string
+		list  string
+		check string
+	}{
+		{
+			name: "kubernetes configmap mount loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":       protectedRule,
+				configMapRevision + "/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "non-rule yaml inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":                protectedRule,
+				".github/workflows/ci.yml": workflow,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "orphan companion test inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":               protectedRule,
+				".backup/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "duplicate rule and companion test in a hidden directory beneath a visible directory are ignored",
+			files: map[string]string{
+				"rule.yaml":                    protectedRule,
+				"team/.hidden/rule.yaml":       protectedRule,
+				"team/.hidden/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "visible nested directory and top-level dot-prefixed files still load",
+			files: map[string]string{
+				"team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				"team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+				".dotfile.yaml":          fmt.Sprintf(ruleFormat, dotfileID),
+				".dotfile_tests.yaml":    fmt.Sprintf(testsFormat, dotfileID),
+			},
+			list:  dotfileID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "rules directory whose own name starts with a dot still loads",
+			root: ".rules",
+			files: map[string]string{
+				"rule.yaml":       protectedRule,
+				"rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if len(c.links) > 0 && runtime.GOOS == "windows" {
+				t.Skip("symlink creation is restricted on windows")
+			}
+			dir := filepath.Join(t.TempDir(), c.root)
+			for name, body := range c.files {
+				path := filepath.Join(dir, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), filePerm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range c.links {
+				if err := os.Symlink(filepath.FromSlash(target), filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, run := range []struct{ command, want string }{{"list", c.list}, {"check", c.check}} {
+				out, errb, code := runCLI("rules", run.command, "--no-builtin-rules", "--rules-dir", dir)
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
 	}
 }
