@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -120,14 +121,14 @@ func runCompanionRuleTests(rulesDirs []string, eng *rule.Engine) (int, error) {
 func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 	var paths []string
 	for _, dir := range rulesDirs {
-		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		err := fs.WalkDir(os.DirFS(dir), ".", func(name string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() || !rule.IsRuleTestFile(path) {
+			if d.IsDir() || !rule.IsRuleTestFile(name) {
 				return nil
 			}
-			paths = append(paths, path)
+			paths = append(paths, filepath.Join(dir, filepath.FromSlash(name)))
 			return nil
 		})
 		if err != nil {
