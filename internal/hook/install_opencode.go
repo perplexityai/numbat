@@ -132,13 +132,6 @@ function forgetSession(sessionID) {
   }
 }
 
-function promptText(parts) {
-  return (parts || [])
-    .filter((part) => part?.type === "text" && !part.synthetic && !part.ignored)
-    .map((part) => part.text || "")
-    .join("\n");
-}
-
 `)
 	b.WriteString(`function forward(lifecycle, payload) {
   try {
@@ -157,88 +150,133 @@ function promptText(parts) {
   } catch (_) {}
 }
 
-export const NumbatPlugin = async ({ directory }) => {
-  return {
-    "chat.message": async (input, output) => {
+const REGISTRATIONS = [];
+
+async function register(registration) {
+  // ctx.*.hook returns a Registration; keeping it lets setup's cleanup dispose it.
+  REGISTRATIONS.push(await registration);
+}
+
+// numbat's "prompt-submit" lifecycle wants the user's prompt text and the
+// session's agent. The V2 prompt hook (SessionPrompt) carries the prompt on
+// input.prompt and the agent on input.agent; the model lives on the session's
+// request context, which is not part of this payload, so it is left to the
+// assistant event that does carry it.
+function promptText(input) {
+  const prompt = input?.prompt;
+  if (typeof prompt === "string") return prompt;
+  return (Array.isArray(prompt) ? prompt : [])
+    .filter((part) => part?.type === "text" && !part.synthetic && !part.ignored)
+    .map((part) => part.text || "")
+    .join("\n");
+}
+
+export default {
+  id: "numbat",
+  async setup(ctx) {
+    const directory = ctx.location.directory;
+
+    await register(ctx.session.hook("prompt", async (input) => {
       if (!input?.sessionID) return;
-      mergeSession(input.sessionID, {
-        subAgent: input.agent,
-        model: input.model?.modelID,
-        modelProvider: input.model?.providerID,
-      });
+      mergeSession(input.sessionID, { subAgent: input.agent });
       forward("prompt-submit", withSession(input.sessionID, {
         sessionID: input.sessionID,
-        prompt: promptText(output?.parts),
+        prompt: promptText(input),
       }, directory));
-    },
-    "chat.params": async (input) => {
-      if (!input?.sessionID) return;
-      mergeSession(input.sessionID, {
-        subAgent: input.agent,
-        model: input.model?.id,
-        modelProvider: input.model?.providerID,
-      });
-    },
-    "tool.execute.before": async (input, output) => {
+    }));
+
+    // The wire keys (tool, callID, args, metadata, output) are the contract the
+    // numbat runtime reads. OpenCode 2.x renamed the sources: the call id is
+    // "id" (was callID), the tool input is "input" (was output.args), and the
+    // after-moment result is "result" (was output). They are forwarded under
+    // the unchanged keys so the runtime needs no OpenCode-version branch.
+    await register(ctx.tool.hook("execute.before", async (input) => {
       forward("opencode-pre-tool", withSession(input?.sessionID, {
         tool: input?.tool,
         sessionID: input?.sessionID,
-        callID: input?.callID,
-        args: output?.args,
+        callID: input?.id,
+        args: input?.input,
       }, directory));
-    },
-    "tool.execute.after": async (input, output) => {
+    }));
+
+    await register(ctx.tool.hook("execute.after", async (input) => {
+      const result = input?.status === "completed" ? input.result : undefined;
       forward("opencode-post-tool", withSession(input?.sessionID, {
         tool: input?.tool,
         sessionID: input?.sessionID,
-        callID: input?.callID,
-        args: input?.args,
-        metadata: output?.metadata,
-        output: output?.output,
+        callID: input?.id,
+        args: input?.input,
+        metadata: result?.metadata,
+        output: result?.output,
       }, directory));
-    },
-    event: async ({ event }) => {
-      if (event?.type === "session.created") {
-        const info = event?.properties?.info;
-        rememberSession(info);
-        forward("session-start", withSession(info?.id, { sessionID: info?.id }, directory));
-      } else if (event?.type === "session.deleted") {
-        const info = event?.properties?.info;
-        forward("session-end", withSession(info?.id, { sessionID: info?.id }, directory));
-        SESSION_CONTEXT.delete(info?.id);
-        forgetSession(info?.id);
-      } else if (event?.type === "message.updated") {
-        const info = event?.properties?.info;
-        if (info?.role !== "assistant" || info?.summary) return;
-        if (!info?.time?.completed) {
-          rememberAssistant(info);
-          return;
-        }
-        if (!rememberCompleted(info.id)) return;
-        rememberAssistant(info);
-        mergeSession(info.sessionID, {
-          cwd: info.path?.cwd,
-          subAgent: info.agent,
-          model: info.modelID,
-          modelProvider: info.providerID,
-        });
-        forward("assistant", withSession(info.sessionID, {
-          sessionID: info.sessionID,
-          timestamp: info.time.completed,
-          message_parts: takeMessageParts(info.id),
-        }, directory));
-      } else if (event?.type === "message.part.updated") {
-        rememberMessagePart(event?.properties?.part);
-      } else if (event?.type === "message.part.removed") {
-        forgetMessagePart(event?.properties);
-      } else if (event?.type === "message.removed") {
-        forgetMessage(event?.properties?.messageID);
-      }
-    },
-  };
-};
+    }));
 
-export default NumbatPlugin;
+    const controller = new AbortController();
+    const events = ctx.event.subscribe({ signal: controller.signal });
+    const consume = (async () => {
+      for await (const event of events) {
+        // Per-event guard, matching forward()'s never-throw discipline: one
+        // malformed event must not end the consumer and silence every later
+        // assistant/session event for the rest of the process.
+        try {
+          handleEvent(event);
+        } catch (_) {}
+      }
+    })();
+    // Aborting the subscription ends the loop; a rejection before that is not
+    // something an observe-only plugin may surface on the host.
+    consume.catch(() => {});
+
+    function handleEvent(event) {
+        if (event?.type === "session.created") {
+          const info = event?.properties?.info;
+          rememberSession(info);
+          forward("session-start", withSession(info?.id, { sessionID: info?.id }, directory));
+        } else if (event?.type === "session.deleted") {
+          const info = event?.properties?.info;
+          forward("session-end", withSession(info?.id, { sessionID: info?.id }, directory));
+          SESSION_CONTEXT.delete(info?.id);
+          forgetSession(info?.id);
+        } else if (event?.type === "message.updated") {
+          const info = event?.properties?.info;
+          if (info?.role !== "assistant" || info?.summary) return;
+          if (!info?.time?.completed) {
+            rememberAssistant(info);
+            return;
+          }
+          if (!rememberCompleted(info.id)) return;
+          rememberAssistant(info);
+          mergeSession(info.sessionID, {
+            cwd: info.path?.cwd,
+            subAgent: info.agent,
+            model: info.modelID,
+            modelProvider: info.providerID,
+          });
+          forward("assistant", withSession(info.sessionID, {
+            sessionID: info.sessionID,
+            timestamp: info.time.completed,
+            message_parts: takeMessageParts(info.id),
+          }, directory));
+        } else if (event?.type === "message.part.updated") {
+          rememberMessagePart(event?.properties?.part);
+        } else if (event?.type === "message.part.removed") {
+          forgetMessagePart(event?.properties);
+        } else if (event?.type === "message.removed") {
+          forgetMessage(event?.properties?.messageID);
+        }
+    }
+
+    return async () => {
+      controller.abort();
+      const registrations = REGISTRATIONS.splice(0);
+      for (const registration of registrations) {
+        try {
+          await registration.dispose();
+        } catch (_) {}
+      }
+    };
+  },
+};
 `)
 	return b.String()
 }
