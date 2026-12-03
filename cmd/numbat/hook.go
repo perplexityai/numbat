@@ -363,23 +363,12 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	// Hook processes are short-lived, so sequence windows use the shared state
 	// database. Unavailable state skips sequence rules; it must not disable an
 	// otherwise clean stateless deny.
-	var seqStore *sequence.Store
-	var stateDB *state.DB
-	var stateErr error
+	var seqState *hookSequenceState
 	if (opts.sel.findings || opts.enforce) && eng != nil {
 		if seqs := eng.SequenceRules(); len(seqs) > 0 {
-			stateDB, stateErr = openHookState(opts.stateDB)
-			if stateErr != nil {
-				em.Diag("warn", fmt.Sprintf("state database unavailable, %d sequence rule(s) skipped for this event: %v", len(seqs), stateErr))
-			} else {
-				seqStore, stateErr = sequence.NewStore(stateDB.Bolt(), seqs, sequence.DefaultConfig())
-				if stateErr != nil {
-					em.Diag("warn", fmt.Sprintf("sequence window state unavailable, %d sequence rule(s) skipped for this event: %v", len(seqs), stateErr))
-				}
-			}
+			seqState = &hookSequenceState{path: opts.stateDB, rules: seqs, em: em}
 		}
 	}
-	sequenceUnavailable := stateErr != nil
 
 	events := hook.MapEvents(lc, agent, sourceAgent, hookEventID(run), payload)
 	if !opts.includeReasoning {
@@ -422,8 +411,8 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		Findings:   opts.sel.findings,
 		Indicators: opts.sel.indicators,
 	}, findingOptions(), indicators).WithEnforce(dec)
-	if seqStore != nil {
-		p.WithSequences(seqStore)
+	if seqState != nil {
+		p.WithSequences(seqState)
 	}
 	var processErr error
 	for _, ev := range events {
@@ -439,9 +428,14 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			}
 		}
 	}
+	var stateErr error
+	if seqState != nil {
+		stateErr = seqState.err
+	}
+	sequenceUnavailable := stateErr != nil
 	// Release the state lock before a potentially slow sink flush.
-	if stateDB != nil {
-		if closeErr := stateDB.Close(); closeErr != nil {
+	if seqState != nil {
+		if closeErr := seqState.db.Close(); closeErr != nil {
 			em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
 			stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
 		}
@@ -704,6 +698,30 @@ func hookEventID(run string) string {
 
 // findingOptions pins one detection time across findings from the same callback.
 func findingOptions() finding.Options { return finding.Options{Now: time.Now()} }
+
+type hookSequenceState struct {
+	path  string
+	rules []*rule.SequenceRule
+	em    *output.Emitter
+	db    *state.DB
+	store *sequence.Store
+	err   error
+}
+
+func (s *hookSequenceState) Observe(ev model.Event) (sequence.Observation, error) {
+	if s.store == nil && s.err == nil {
+		s.db, s.err = openHookState(s.path)
+		if s.err != nil {
+			s.em.Diag("warn", fmt.Sprintf("state database unavailable, %d sequence rule(s) skipped for this event: %v", len(s.rules), s.err))
+		} else if s.store, s.err = sequence.NewStore(s.db.Bolt(), s.rules, sequence.DefaultConfig()); s.err != nil {
+			s.em.Diag("warn", fmt.Sprintf("sequence window state unavailable, %d sequence rule(s) skipped for this event: %v", len(s.rules), s.err))
+		}
+	}
+	if s.err != nil {
+		return sequence.Observation{}, nil
+	}
+	return s.store.Observe(ev)
+}
 
 // openHookState opens the shared state database for one hook invocation: the
 // --state-db override, or state.db under a numbat-owned directory in the
