@@ -632,6 +632,17 @@ below.
                              detects but never blocks.
                              A relevant numbat error, panic, or uncertain match
                              suppresses its deny response.
+--stream                     handle each stdin line as one EVENT payload and
+                             write one response line per input line, in
+                             order, as separate invocations would. Payloads
+                             are single-line JSON. Compiled rules are reused
+                             until a file under a --rules-dir changes mode,
+                             size, or modification time; a file changed in
+                             the last two seconds, or a path that cannot be
+                             read, recompiles them for every payload. A
+                             caller that abandons a response must restart
+                             the process. Unavailable for agents with
+                             exit-code denials.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;
@@ -949,3 +960,6 @@ above document additional scan and timeline conditions.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's
   deny contract uses exit code 2.
+  With `--stream` it returns `1` for rules that fail to load or compile at
+  startup, a failed payload read or response write, an agent with exit-code
+  denials, and, after answering, a payload whose handling panicked.
