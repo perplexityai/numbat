@@ -124,6 +124,9 @@ func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 			if err != nil {
 				return err
 			}
+			if d.IsDir() && path != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			if d.IsDir() || !rule.IsRuleTestFile(path) {
 				return nil
 			}

@@ -644,7 +644,8 @@ Companion tests for sequence rules list the ordered events inside one case.
 
 Pass `--rules-dir DIR` more than once to load multiple operator directories.
 numbat walks each directory recursively in path order and skips companion test
-files.
+files and directories whose names start with `.`, so a Kubernetes ConfigMap
+mount loads each file once.
 
 ```sh
 numbat scan --rules-dir ./team-rules --rules-dir ./host-rules
