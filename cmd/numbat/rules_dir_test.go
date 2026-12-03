@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -310,6 +312,125 @@ cases:
 	}
 	if !strings.Contains(out, "rules ok: 1 compiled, 2 tests passed") {
 		t.Fatalf("check output = %q", out)
+	}
+}
+
+func TestRulesCheckFindsCompanionTestsThroughLinks(t *testing.T) {
+	const (
+		ruleFileName          = "protected_action.yaml"
+		testFileName          = "protected_action_tests.yaml"
+		linkDirName           = "linked-rules"
+		nestedSubdir          = "nested"
+		rulesFilePerm         = 0o644
+		rulesDirPerm          = 0o755
+		exitCodeOK            = 0
+		exitCodeError         = 1
+		wantTwoTestsPassedOut = "rules ok: 1 compiled, 2 tests passed\n"
+		wantFailStderrFmt     = "rule tests %q case unexpected-match: expected no_match for local.protected_action\n"
+		protectedActionRule   = `
+id: local.protected_action
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(command, command.name == "example")'
+`
+		protectedActionPass = `
+rule_id: local.protected_action
+cases:
+  - name: matches-example
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example run
+  - name: ignores-other
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo ok
+`
+		protectedActionFail = `
+rule_id: local.protected_action
+cases:
+  - name: unexpected-match
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: example run
+`
+	)
+
+	cases := []struct {
+		name          string
+		symlinkDir    bool
+		subdir        string
+		testBody      string
+		wantCode      int
+		wantStdout    string
+		wantStderrFmt string
+	}{
+		{
+			name:          "nested companion test failure names the path under the rules directory",
+			subdir:        nestedSubdir,
+			testBody:      protectedActionFail,
+			wantCode:      exitCodeError,
+			wantStderrFmt: wantFailStderrFmt,
+		},
+		{
+			name:       "symlinked directory runs companion tests",
+			symlinkDir: true,
+			testBody:   protectedActionPass,
+			wantCode:   exitCodeOK,
+			wantStdout: wantTwoTestsPassedOut,
+		},
+		{
+			name:          "symlinked directory reports a nested failing companion test under the linked path",
+			symlinkDir:    true,
+			subdir:        nestedSubdir,
+			testBody:      protectedActionFail,
+			wantCode:      exitCodeError,
+			wantStderrFmt: wantFailStderrFmt,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.symlinkDir && runtime.GOOS == "windows" {
+				t.Skip("symlink creation is restricted on windows")
+			}
+			realDir := t.TempDir()
+			writeDir := filepath.Join(realDir, tc.subdir)
+			if err := os.MkdirAll(writeDir, rulesDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(writeDir, ruleFileName), []byte(protectedActionRule), rulesFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(writeDir, testFileName), []byte(tc.testBody), rulesFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			rulesDir := realDir
+			if tc.symlinkDir {
+				rulesDir = filepath.Join(t.TempDir(), linkDirName)
+				if err := os.Symlink(realDir, rulesDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			out, errb, code := runCLI("rules", "check", "--no-builtin-rules", "--rules-dir", rulesDir)
+			wantStderr := ""
+			if tc.wantStderrFmt != "" {
+				wantStderr = fmt.Sprintf(tc.wantStderrFmt, filepath.Join(rulesDir, tc.subdir, testFileName))
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, out, errb)
+			}
+			if out != tc.wantStdout {
+				t.Fatalf("stdout = %q, want %q (stderr=%q)", out, tc.wantStdout, errb)
+			}
+			if errb != wantStderr {
+				t.Fatalf("stderr = %q, want %q", errb, wantStderr)
+			}
+		})
 	}
 }
 
