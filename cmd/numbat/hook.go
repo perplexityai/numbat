@@ -421,23 +421,23 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			em.Diag("error", fmt.Sprintf("process hook:%s event %s: %v", agent, ev.EventID, err))
 		}
 	}
-	if opts.sel.indicators {
-		for _, ind := range indicators.Materialize() {
-			if emitErr := em.EmitIndicator(ind); emitErr != nil {
-				em.Diag("error", fmt.Sprintf("emit indicator %s=%s: %v", ind.Type, ind.Value, emitErr))
-			}
-		}
-	}
 	var stateErr error
 	if seqState != nil {
 		stateErr = seqState.err
 	}
 	sequenceUnavailable := stateErr != nil
-	// Release the state lock before a potentially slow sink flush.
+	// Release the state lock before indicator output and a potentially slow sink flush.
 	if seqState != nil {
 		if closeErr := seqState.db.Close(); closeErr != nil {
 			em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
 			stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
+		}
+	}
+	if opts.sel.indicators {
+		for _, ind := range indicators.Materialize() {
+			if emitErr := em.EmitIndicator(ind); emitErr != nil {
+				em.Diag("error", fmt.Sprintf("emit indicator %s=%s: %v", ind.Type, ind.Value, emitErr))
+			}
 		}
 	}
 	// A state error remains fatal unless a clean stateless match already proved
