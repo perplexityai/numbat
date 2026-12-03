@@ -36,7 +36,7 @@ func piPluginSourceWithArgs(binary string, runtimeArgs []string, enforce bool) s
 	b.WriteString("const EXTRA_ARGS = " + jsArgs(extra) + ";\n")
 	b.WriteString("const ENFORCE = " + fmt.Sprintf("%t", enforce) + ";\n")
 	b.WriteString("const INCLUDE_REASONING = EXTRA_ARGS.includes(\"--include-reasoning\");\n")
-	b.WriteString("const MAX_STDOUT_BYTES = 1024 * 1024;\n")
+	b.WriteString("const MAX_REPLY_LENGTH = 1024 * 1024;\n")
 	b.WriteString("const NUMBAT_DEADLINE_MS = 9000;\n")
 	b.WriteString("let stream;\n\n")
 	b.WriteString(`function body(ctx, payload) {
@@ -65,7 +65,7 @@ function forward(lifecycle, payload) {
 function stopStream(s) {
   if (stream !== s) return;
   stream = undefined;
-  s.child.kill();
+  s.child.kill("SIGKILL");
   for (const reply of s.pending.splice(0)) reply(undefined);
 }
 
@@ -73,18 +73,21 @@ function startStream() {
   const child = spawn(NUMBAT_BIN, ["hook", "pre-tool", "--agent", "pi", "--stream", ...EXTRA_ARGS], {
     stdio: ["pipe", "pipe", "ignore"],
   });
-  const s = { child, pending: [], buffer: "" };
+  const s = (stream = { child, pending: [], buffer: "" });
   child.on("error", () => stopStream(s));
   child.on("close", () => stopStream(s));
-  child.stdin.on("error", () => {});
+  child.stdin.on("error", () => stopStream(s));
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     const lines = (s.buffer + chunk).split("\n");
     s.buffer = lines.pop();
-    for (const line of lines) s.pending.shift()?.(line.length > MAX_STDOUT_BYTES ? undefined : line);
-    if (s.buffer.length > MAX_STDOUT_BYTES) stopStream(s);
+    for (const line of lines) {
+      if (!s.pending.length) return stopStream(s);
+      s.pending.shift()(line.length > MAX_REPLY_LENGTH ? undefined : line);
+    }
+    if (s.buffer.length > MAX_REPLY_LENGTH) stopStream(s);
   });
-  for (const handle of [child, child.stdin, child.stdout]) handle.unref();
+  for (const handle of [child, child.stdin, child.stdout]) handle.unref?.();
   return s;
 }
 
