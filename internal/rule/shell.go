@@ -283,7 +283,11 @@ func (a *shellAnalyzer) parseDialect(source string, dialect commandDialect, dept
 	outerPrevious, outerResolve, outerAssignments := a.previousStatements, a.resolveNames, a.scriptAssignments
 	a.previousStatements = previousStatements(file)
 	a.scriptAssignments = scriptNames(file)
-	a.resolveNames = a.staticNamesResolvable(source, file)
+	resolvable, inferable := a.staticNamesResolvable(source, file)
+	a.resolveNames = resolvable
+	if !inferable {
+		a.scriptAssignments = nil
+	}
 	a.walk(source, file, depth, make(map[string]*syntax.Stmt), make(map[string]bool), wrappers)
 	a.previousStatements, a.resolveNames, a.scriptAssignments = outerPrevious, outerResolve, outerAssignments
 }
@@ -319,19 +323,20 @@ func previousStatements(root syntax.Node) map[*syntax.Stmt]*syntax.Stmt {
 	return previous
 }
 
-func (a *shellAnalyzer) staticNamesResolvable(source string, root syntax.Node) bool {
+func (a *shellAnalyzer) staticNamesResolvable(source string, root syntax.Node) (bool, bool) {
 	if strings.Contains(source, "IFS") {
-		return false
+		return false, false
 	}
-	resolvable := true
-	statements := 0
+	resolvable, inferable, inferred := true, true, false
 	syntax.Walk(root, func(node syntax.Node) bool {
 		if !resolvable {
 			return false
 		}
 		switch node := node.(type) {
-		case *syntax.DeclClause, *syntax.ArithmCmd, *syntax.ArithmExp, *syntax.LetClause, *syntax.CStyleLoop, *syntax.CoprocClause, *syntax.TestClause:
+		case *syntax.DeclClause, *syntax.ArithmCmd, *syntax.ArithmExp, *syntax.LetClause, *syntax.CStyleLoop, *syntax.CoprocClause:
 			resolvable = false
+		case *syntax.TestClause:
+			inferable = false
 		case *syntax.Redirect:
 			if node.N != nil && strings.HasPrefix(node.N.Value, "{") {
 				resolvable = false
@@ -341,19 +346,14 @@ func (a *shellAnalyzer) staticNamesResolvable(source string, root syntax.Node) b
 				resolvable = false
 			}
 		case *syntax.Stmt:
-			// Apply the projection's work bound before resolving commands here.
-			statements++
-			if statements > maxShellCommands {
-				resolvable = false
-				return false
-			}
 			call, ok := node.Cmd.(*syntax.CallExpr)
 			if !ok || len(call.Args) == 0 {
 				return true
 			}
 			args := call.Args
-			if resolved, _ := a.resolveExecutable(node, args[0]); resolved != nil {
+			if resolved, scriptWide := a.resolveExecutable(node, args[0]); resolved != nil {
 				args = append(resolved, args[1:]...)
+				inferred = inferred || scriptWide
 			}
 			for len(args) > 0 {
 				name, ok := commandName(args)
@@ -372,18 +372,19 @@ func (a *shellAnalyzer) staticNamesResolvable(source string, root syntax.Node) b
 					}
 					continue
 				case "trap", "eval", "source", ".", "unset", "readonly", "declare", "typeset", "local", "nameref",
-					"export", "set", "shopt", "enable", "alias", "emulate", "setopt", "print",
-					"read", "readarray", "mapfile", "getopts", "wait", "compgen", "printf", "test", "[":
+					"export", "set", "shopt", "enable", "alias", "emulate", "setopt", "print":
+					resolvable = false
+				case "read", "readarray", "mapfile", "getopts", "wait", "compgen", "printf", "test", "[":
 					// Builtins can write through expanded names, printf formats,
 					// or arithmetic test operands; do not infer their targets.
-					resolvable = false
+					inferable = false
 				}
 				return true
 			}
 		}
 		return true
 	})
-	return resolvable
+	return resolvable && (inferable || !inferred), inferable
 }
 
 func (a *shellAnalyzer) resolveExecutable(stmt *syntax.Stmt, word *syntax.Word) ([]*syntax.Word, bool) {
@@ -503,12 +504,14 @@ func scriptNames(file *syntax.File) map[string]*scriptAssignment {
 	}
 	var current *syntax.Stmt
 	arithmetic := false
+	statements := 0
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch node := node.(type) {
 		case *syntax.BinaryArithm, *syntax.UnaryArithm:
 			arithmetic = true
 		case *syntax.Stmt:
 			current = node
+			statements++
 		case *syntax.Assign:
 			if node.Name != nil {
 				write(node.Name.Value, current)
@@ -520,7 +523,7 @@ func scriptNames(file *syntax.File) map[string]*scriptAssignment {
 		}
 		return true
 	})
-	if arithmetic {
+	if arithmetic || statements > maxShellCommands {
 		return nil
 	}
 	return assignments
