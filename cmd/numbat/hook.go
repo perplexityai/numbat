@@ -669,7 +669,7 @@ func hookRulesStamp(dirs []string) (string, error) {
 			}
 			modified := info.ModTime()
 			if time.Since(modified).Abs() < hookRulesSettle {
-				modified = time.Now()
+				return fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
 			}
 			_, err = fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond())
 			return err
