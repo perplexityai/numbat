@@ -663,7 +663,9 @@ validated but absent from `rules list`, which prints the effective compiled
 catalog.
 
 For fleet policy, deploy a versioned operator directory separately from the
-binary. Installed hook callbacks reload it on each invocation; a running
+binary. Installed hook callbacks reload it on each invocation; a
+`hook --stream` process reloads it when a file's mode, size, or modification
+time changes; a running
 `collect` process must restart after a change. Keep policy files outside agent
 workspaces and read-only to the monitored user when possible. numbat validates
 rules but does not verify signed rule bundles:
