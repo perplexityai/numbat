@@ -363,10 +363,10 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	// Hook processes are short-lived, so sequence windows use the shared state
 	// database. Unavailable state skips sequence rules; it must not disable an
 	// otherwise clean stateless deny.
-	var seqState *hookSequenceState
+	var seqState hookSequenceState
 	if (opts.sel.findings || opts.enforce) && eng != nil {
 		if seqs := eng.SequenceRules(); len(seqs) > 0 {
-			seqState = &hookSequenceState{path: opts.stateDB, rules: seqs, em: em}
+			seqState = hookSequenceState{path: opts.stateDB, rules: seqs, em: em}
 		}
 	}
 
@@ -411,8 +411,8 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		Findings:   opts.sel.findings,
 		Indicators: opts.sel.indicators,
 	}, findingOptions(), indicators).WithEnforce(dec)
-	if seqState != nil {
-		p.WithSequences(seqState)
+	if seqState.rules != nil {
+		p.WithSequences(&seqState)
 	}
 	var processErr error
 	for _, ev := range events {
@@ -421,17 +421,12 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			em.Diag("error", fmt.Sprintf("process hook:%s event %s: %v", agent, ev.EventID, err))
 		}
 	}
-	var stateErr error
-	if seqState != nil {
-		stateErr = seqState.err
-	}
+	stateErr := seqState.err
 	sequenceUnavailable := stateErr != nil
 	// Release the state lock before indicator output and a potentially slow sink flush.
-	if seqState != nil {
-		if closeErr := seqState.db.Close(); closeErr != nil {
-			em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
-			stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
-		}
+	if closeErr := seqState.db.Close(); closeErr != nil {
+		em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
+		stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
 	}
 	if opts.sel.indicators {
 		for _, ind := range indicators.Materialize() {
