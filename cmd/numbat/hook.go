@@ -659,9 +659,12 @@ func hookRulesStamp(dirs []string) (string, error) {
 	stamp := sha256.New()
 	for _, dir := range dirs {
 		files := os.DirFS(dir)
-		err := fs.WalkDir(files, ".", func(name string, _ fs.DirEntry, err error) error {
+		err := fs.WalkDir(files, ".", func(name string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
+			}
+			if d.IsDir() && name != "." && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
 			}
 			info, err := fs.Stat(files, name)
 			if err != nil {
