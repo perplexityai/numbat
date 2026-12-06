@@ -31,6 +31,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "oversized reply line allows", batches: [][]string{{"huge"}}, want: "allow", log: "start\n"},
 		{name: "oversized partial reply restarts", batches: [][]string{{"flood"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
 		{name: "missing binary allows", bin: "missing", batches: [][]string{{"deny"}}, want: "allow"},
+		{name: "tool result uses its own stream and never blocks", batches: [][]string{{"result"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
 		{name: "session shutdown kills stub", batches: [][]string{{"allow"}}, shutdown: true, want: "allow SIGKILL", log: "start\n"},
 	}
 	for _, name := range []string{"node", "bun"} {
@@ -75,7 +76,7 @@ const fs = require("node:fs");
 if (!process.argv.includes("--stream")) process.exit(1);
 fs.appendFileSync(%q, "start\n");
 const deny = '{"block":true,"reason":"r"}\n';
-const replies = { deny, allow: "{}\n", extra: "{}\n" + deny, huge: deny.replace(':"r"', ':"' + "r".repeat(1 << 20) + '"'), flood: "x".repeat(2 << 20) };
+const replies = { deny, result: deny, allow: "{}\n", extra: "{}\n" + deny, huge: deny.replace(':"r"', ':"' + "r".repeat(1 << 20) + '"'), flood: "x".repeat(2 << 20) };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const command = JSON.parse(line).tool_input.command;
   if (command === "exit") process.exit(0);
@@ -93,7 +94,7 @@ forward = () => {};
 const handlers = new Map();
 install({ on(name, handler) { handlers.set(name, handler); } });
 const ctx = { cwd: "/w", sessionManager: { getSessionId() { return "s1"; } } };
-const call = (command) => handlers.get("tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+const call = (command) => handlers.get(command === "result" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
 const results = [];
 const realSetTimeout = setTimeout;
 globalThis.setTimeout = (fn, ms) => realSetTimeout(() => {
@@ -104,7 +105,7 @@ for (const batch of JSON.parse(process.argv[2])) {
   for (const result of await Promise.all(batch.map(call))) results.push(result?.block === true ? "block" : "allow");
 }
 if (process.argv[3] === "true") {
-  const child = typeof stream === "undefined" ? undefined : stream?.child;
+  const child = streams["pre-tool"]?.child;
   const exited = new Promise((resolve) => (child ? child.once("exit", (_, signal) => resolve(signal)).ref() : resolve("none")));
   await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
   results.push(await exited);

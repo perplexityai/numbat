@@ -38,7 +38,7 @@ func piPluginSourceWithArgs(binary string, runtimeArgs []string, enforce bool) s
 	b.WriteString("const INCLUDE_REASONING = EXTRA_ARGS.includes(\"--include-reasoning\");\n")
 	b.WriteString("const MAX_REPLY_LENGTH = 1024 * 1024;\n")
 	b.WriteString("const NUMBAT_DEADLINE_MS = 9000;\n")
-	b.WriteString("let stream;\n\n")
+	b.WriteString("const streams = {};\n\n")
 	b.WriteString(`function body(ctx, payload) {
   return {
     cwd: ctx?.cwd,
@@ -63,17 +63,17 @@ function forward(lifecycle, payload) {
 }
 
 function stopStream(s) {
-  if (stream !== s) return;
-  stream = undefined;
+  if (streams[s.lifecycle] !== s) return;
+  delete streams[s.lifecycle];
   s.child.kill("SIGKILL");
   for (const reply of s.pending.splice(0)) reply(undefined);
 }
 
-function startStream() {
-  const child = spawn(NUMBAT_BIN, ["hook", "pre-tool", "--agent", "pi", "--stream", ...EXTRA_ARGS], {
+function startStream(lifecycle) {
+  const child = spawn(NUMBAT_BIN, ["hook", lifecycle, "--agent", "pi", "--stream", ...EXTRA_ARGS], {
     stdio: ["pipe", "pipe", "ignore"],
   });
-  const s = (stream = { child, pending: [], buffer: "" });
+  const s = (streams[lifecycle] = { lifecycle, child, pending: [], buffer: "" });
   child.on("error", () => stopStream(s));
   child.on("close", () => stopStream(s));
   child.stdin.on("error", () => stopStream(s));
@@ -91,15 +91,15 @@ function startStream() {
   return s;
 }
 
-function preTool(payload) {
+function decide(lifecycle, payload) {
   if (!ENFORCE) {
-    forward("pre-tool", payload);
+    forward(lifecycle, payload);
     return undefined;
   }
   return new Promise((resolve) => {
     try {
       const input = JSON.stringify(payload) + "\n";
-      const s = (stream ??= startStream());
+      const s = (streams[lifecycle] ??= startStream(lifecycle));
       const timer = setTimeout(() => stopStream(s), NUMBAT_DEADLINE_MS);
       s.pending.push((line) => {
         clearTimeout(timer);
@@ -124,11 +124,11 @@ export default function (pi) {
   pi.on("before_agent_start", async (event, ctx) => {
     forward("prompt-submit", body(ctx, { prompt: event.prompt }));
   });
-  pi.on("tool_call", async (event, ctx) => preTool(body(ctx, {
+  pi.on("tool_call", async (event, ctx) => decide("pre-tool", body(ctx, {
     tool_call_id: event.toolCallId, tool_name: event.toolName, tool_input: event.input,
   })));
   pi.on("tool_result", async (event, ctx) => {
-    forward("post-tool", body(ctx, {
+    await decide("post-tool", body(ctx, {
       tool_call_id: event.toolCallId, tool_name: event.toolName, tool_input: event.input,
       tool_result: event.details, is_error: event.isError,
       tool_response: { content: event.content, details: event.details, isError: event.isError },
@@ -154,7 +154,7 @@ export default function (pi) {
     }));
   });
   pi.on("session_shutdown", async (event, ctx) => {
-    if (stream) stopStream(stream);
+    Object.values(streams).forEach(stopStream);
     forward("session-end", body(ctx, { reason: event.reason }));
   });
 }
