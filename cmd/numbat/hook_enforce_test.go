@@ -762,6 +762,7 @@ func TestEnforceOnAllowIsSingleWrite(t *testing.T) {
 }
 
 func TestEnforceOffAllowIsSingleWrite(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	w := &countingWriter{}
 	code := runHookEvent("pre-tool",
 		[]string{"--agent", "claude"},

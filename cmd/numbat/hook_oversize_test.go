@@ -25,6 +25,7 @@ func oversizePayload() string {
 // hook writes the inert allow passthrough ({}), exits 0, and emits a diagnostic
 // naming the oversize condition. The host agent is never blocked.
 func TestHookOversizeStdinObserveFailsOpen(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	var out, errb bytes.Buffer
 	code := runHookEvent("pre-tool", []string{"--agent", "claude"}, strings.NewReader(oversizePayload()), &out, &errb)
 	if code != 0 {
@@ -139,6 +140,7 @@ func TestDecodeHookPayloadRequiresJSONObject(t *testing.T) {
 // body of EXACTLY maxHookStdin bytes must NOT be misreported as oversized — the
 // hook passes through with exit 0 and no oversized_payload diagnostic.
 func TestHookExactCapStdinDecodes(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	var out, errb bytes.Buffer
 	body := exactLenPayload(t, maxHookStdin)
 	code := runHookEvent("pre-tool", []string{"--agent", "claude"}, strings.NewReader(body), &out, &errb)
@@ -156,6 +158,7 @@ func TestHookExactCapStdinDecodes(t *testing.T) {
 // A normally-sized payload still decodes and the hook still passes through: the
 // bound only trips past the cap, so the common case is unaffected.
 func TestHookNormalStdinUnderCapDecodes(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	var out, errb bytes.Buffer
 	body := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}`
 	code := runHookEvent("pre-tool", []string{"--agent", "claude"}, strings.NewReader(body), &out, &errb)
