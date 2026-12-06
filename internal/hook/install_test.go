@@ -384,6 +384,9 @@ func TestInstallEnforces0600OnPreExistingFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"model":"opus"}`), 0o644); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("seed chmod: %v", err)
+	}
 	if info, _ := os.Stat(path); !modeMatches(info.Mode().Perm(), 0o644) {
 		t.Fatalf("seed perms = %o, want 644", info.Mode().Perm())
 	}
