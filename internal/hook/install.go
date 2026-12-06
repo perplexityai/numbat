@@ -1420,7 +1420,11 @@ func mkdirAllMode(dir string, mode os.FileMode) error {
 	if err := mkdirAllMode(filepath.Dir(dir), mode); err != nil {
 		return err
 	}
-	if err := os.Mkdir(dir, mode); err != nil {
+	err := os.Mkdir(dir, mode)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	return os.Chmod(dir, mode)
