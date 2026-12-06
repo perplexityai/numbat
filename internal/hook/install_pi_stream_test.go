@@ -3,6 +3,7 @@ package hook
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -63,7 +64,11 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if got := strings.TrimSpace(string(out)); got != tt.want {
 					t.Errorf("results = %q, want %q", got, tt.want)
 				}
-				if got, _ := os.ReadFile(logPath); string(got) != tt.log {
+				got, err := os.ReadFile(logPath)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if string(got) != tt.log {
 					t.Errorf("stub log = %q, want %q", got, tt.log)
 				}
 			})
