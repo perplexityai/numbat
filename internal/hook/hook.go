@@ -2407,7 +2407,7 @@ func portableToolFamily(agent, name string) string {
 		switch lower {
 		case "execute_bash", "shell":
 			return "shell"
-		case "fs_read", "read":
+		case "fs_read", "read", "read_file":
 			return "read"
 		case "fs_write", "write", "str_replace":
 			return "write"
