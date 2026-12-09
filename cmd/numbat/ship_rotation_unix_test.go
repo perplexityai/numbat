@@ -7,11 +7,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/perplexityai/numbat/internal/output"
 )
@@ -326,4 +329,79 @@ func TestShipStateKeepsEmptyPassedSegments(t *testing.T) {
 	if cursor.resetReason != "" || cursor.checkpoint.PassedFileIDs == nil {
 		t.Fatalf("reloaded checkpoint = %+v (reset %q), want an empty passed list", cursor.checkpoint, cursor.resetReason)
 	}
+}
+
+// A shutdown signal must not strand records written since the last poll:
+// ship drains the rotated backlog and the active file before it exits, and a
+// restart sends nothing again.
+func TestShipDrainsBeforeExitOnShutdown(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+	writer := rotatingTestSink(t, inputPath, 400)
+	var want []string
+	for i := range 40 {
+		line := fmt.Sprintf(`{"record_type":"event","event_id":"s-%03d"}`, i)
+		want = append(want, line)
+		if _, err := writer.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if segments, err := filepath.Glob(inputPath + ".*[0-9]"); err != nil || len(segments) < 2 {
+		t.Fatalf("segments = %v (%v), want several rotations", segments, err)
+	}
+	sink := newFlakySink()
+	sink.healthy.Store(true)
+	defer sink.srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for run := range 2 {
+		if code := runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(sink.srv.URL), io.Discard); code != 0 {
+			t.Fatalf("run %d: runShipLoop returned %d", run, code)
+		}
+		var got []string
+		for _, line := range sink.deliveredLines() {
+			got = append(got, string(line))
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("run %d: delivered %d records before exit, want all %d once in write order:\ngot  %v", run, len(got), len(want), got)
+		}
+	}
+}
+
+// The final drain is bounded: a request that hangs past the deadline does not
+// hold ship open, and its batch is left unacknowledged for the next start.
+func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+	size := writeSpool(t, inputPath, "late", 3)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+	}))
+	defer srv.Close()
+	start := time.Now()
+	var stderr bytes.Buffer
+	if code := finishShip(inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), 100*time.Millisecond, &stderr); code != 0 {
+		t.Fatalf("finishShip returned %d", code)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("finishShip took %s, want it to stop at the deadline", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "final drain stopped after 100ms") {
+		t.Fatalf("stderr = %q, want the deadline reported", stderr.String())
+	}
+	if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset != 0 {
+		t.Fatalf("checkpoint offset = %d after the deadline, want the hung batch unacknowledged", cursor.checkpoint.Offset)
+	}
+	close(release)
+	// Let the abandoned pass finish before the temporary directory is removed.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset == size {
+			return
+		}
+	}
+	t.Fatalf("abandoned pass never acknowledged the released batch")
 }

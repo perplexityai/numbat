@@ -575,7 +575,11 @@ contract and environment-only secrets. Failed delivery retries use exponential
 backoff with jitter. `ship` runs until SIGINT or SIGTERM; an in-flight request
 is bounded by `--http-timeout`. During adaptive delivery, a successful in-flight
 request is checkpointed before shutdown, and no further split request starts
-after cancellation is observed.
+after cancellation is observed. After the signal, `ship` makes one final pass
+over the rotated backlog and the active file for up to 20 seconds, so records
+written since the last poll are delivered before it exits; a request still in
+flight at that deadline is not checkpointed and is sent again on the next
+start. A second SIGINT or SIGTERM terminates `ship` at once.
 
 ## hook
 
@@ -978,8 +982,8 @@ above document additional scan and timeline conditions.
 
 - `collect` exits `0` after a graceful signal-driven shutdown and `1` for an
   initialization, listener, server, or sink failure.
-- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`,
-  even while delivery is stalled; setup, lock, or state failures return `1`, and
+- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`
+  after the final pass, even while delivery is stalled; setup, lock, or state failures return `1`, and
   invalid CLI configuration returns `2`.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's

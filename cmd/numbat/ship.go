@@ -26,13 +26,16 @@ import (
 )
 
 const (
-	defaultShipPoll     = 2 * time.Second
-	maxShipRetryDelay   = time.Minute
-	maxShipBatchBytes   = 4 << 20
-	maxShipRecordBytes  = 64 << 20
-	shipHTTPBufferBytes = maxShipBatchBytes + maxShipRecordBytes
-	shipStateVersion    = 1
-	shipGuardBytes      = 4 << 10
+	defaultShipPoll   = 2 * time.Second
+	maxShipRetryDelay = time.Minute
+	// shipFinalDrainTimeout bounds the last pass after a shutdown signal,
+	// leaving margin inside the common 30-second container termination grace.
+	shipFinalDrainTimeout = 20 * time.Second
+	maxShipBatchBytes     = 4 << 20
+	maxShipRecordBytes    = 64 << 20
+	shipHTTPBufferBytes   = maxShipBatchBytes + maxShipRecordBytes
+	shipStateVersion      = 1
+	shipGuardBytes        = 4 << 10
 	// maxShipDrainedFileIDs bounds each list of segment IDs kept in state.
 	maxShipDrainedFileIDs = 1024
 )
@@ -202,6 +205,8 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// A second signal during the final drain terminates the process.
+	context.AfterFunc(ctx, stop)
 	fmt.Fprintf(stderr, "numbat ship: shipping %s to the configured HTTP endpoint (Ctrl-C to stop)\n", *inputPath)
 	return runShipLoop(ctx, *inputPath, *statePath, shipDestinationID(*httpURL), *poll, *maxBatchBytes, factory, stderr)
 }
@@ -221,7 +226,7 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 	for {
 		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
 		if ctx.Err() != nil {
-			return 0
+			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
 		}
 		switch {
 		case err != nil && !stalled:
@@ -242,10 +247,49 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0
+			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
 		case <-timer.C:
 		}
 	}
+}
+
+// finishShip drains what is available once more after a shutdown signal, so
+// records written since the last poll are not left on storage that may not
+// outlive the process. It repeats passes while they make progress, because a
+// rotated segment is only left after a second pass confirms its end, and
+// returns at the deadline even if a request is still in flight; that batch is
+// not checkpointed and is sent again on the next start.
+func finishShip(inputPath, statePath string, cursor shipCursor, maxBatchBytes int64, factory shipSinkFactory, timeout time.Duration, stderr io.Writer) int {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		for {
+			before := cursor
+			next, err := drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
+			if err != nil || ctx.Err() != nil || !shipCursorMoved(before, next) {
+				done <- err
+				return
+			}
+			cursor = next
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			fmt.Fprintf(stderr, "ship: final drain: %v; undelivered records remain in %s\n", err, inputPath)
+		}
+	case <-ctx.Done():
+		fmt.Fprintf(stderr, "ship: final drain stopped after %s; undelivered records remain in %s\n", timeout, inputPath)
+	}
+	return 0
+}
+
+func shipCursorMoved(before, after shipCursor) bool {
+	return before.checkpoint.FileID != after.checkpoint.FileID ||
+		before.checkpoint.Offset != after.checkpoint.Offset ||
+		before.rotationEOFID != after.rotationEOFID ||
+		before.rotationEOFOffset != after.rotationEOFOffset
 }
 
 func shipRetryDelay(base time.Duration, failures int) time.Duration {
