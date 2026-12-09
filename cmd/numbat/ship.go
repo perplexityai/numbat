@@ -26,13 +26,18 @@ import (
 )
 
 const (
-	defaultShipPoll     = 2 * time.Second
-	maxShipRetryDelay   = time.Minute
-	maxShipBatchBytes   = 4 << 20
-	maxShipRecordBytes  = 64 << 20
-	shipHTTPBufferBytes = maxShipBatchBytes + maxShipRecordBytes
-	shipStateVersion    = 1
-	shipGuardBytes      = 4 << 10
+	defaultShipPoll   = 2 * time.Second
+	maxShipRetryDelay = time.Minute
+	// shipFinalDrainTimeout bounds the last pass after a shutdown signal,
+	// leaving margin inside the common 30-second container termination grace.
+	shipFinalDrainTimeout = 20 * time.Second
+	maxShipBatchBytes     = 4 << 20
+	maxShipRecordBytes    = 64 << 20
+	shipHTTPBufferBytes   = maxShipBatchBytes + maxShipRecordBytes
+	shipStateVersion      = 1
+	shipGuardBytes        = 4 << 10
+	// maxShipDrainedFileIDs bounds each list of segment IDs kept in state.
+	maxShipDrainedFileIDs = 1024
 )
 
 // errShipRecordTooLarge is a sentinel (distinct from a fatal read error) for an
@@ -48,6 +53,13 @@ type shipCheckpoint struct {
 	GuardSHA256       string   `json:"guard_sha256,omitempty"`
 	DestinationSHA256 string   `json:"destination_sha256"`
 	DrainedFileIDs    []string `json:"drained_file_ids,omitempty"`
+	// PassedFileIDs lists the retained segments ordered before an offset-0
+	// checkpoint without a content guard. Such a checkpoint names its file only
+	// by identity, which a newer file can reuse once that file is rotated and
+	// pruned; a segment outside this list shows the file has rotated. An
+	// empty list is kept (omitzero) so it stays distinct from state written
+	// before this field existed.
+	PassedFileIDs []string `json:"passed_file_ids,omitzero"`
 }
 
 // shipCursor retains an acknowledged offset in memory when persisting the
@@ -193,6 +205,8 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// A second signal during the final drain terminates the process.
+	context.AfterFunc(ctx, stop)
 	fmt.Fprintf(stderr, "numbat ship: shipping %s to the configured HTTP endpoint (Ctrl-C to stop)\n", *inputPath)
 	return runShipLoop(ctx, *inputPath, *statePath, shipDestinationID(*httpURL), *poll, *maxBatchBytes, factory, stderr)
 }
@@ -212,7 +226,7 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 	for {
 		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
 		if ctx.Err() != nil {
-			return 0
+			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
 		}
 		switch {
 		case err != nil && !stalled:
@@ -233,10 +247,49 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0
+			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
 		case <-timer.C:
 		}
 	}
+}
+
+// finishShip drains what is available once more after a shutdown signal, so
+// records written since the last poll are not left on storage that may not
+// outlive the process. It repeats passes while they make progress, because a
+// rotated segment is only left after a second pass confirms its end, and
+// returns at the deadline even if a request is still in flight; that batch is
+// not checkpointed and is sent again on the next start.
+func finishShip(inputPath, statePath string, cursor shipCursor, maxBatchBytes int64, factory shipSinkFactory, timeout time.Duration, stderr io.Writer) int {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		for {
+			before := cursor
+			next, err := drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
+			if err != nil || ctx.Err() != nil || !shipCursorMoved(before, next) {
+				done <- err
+				return
+			}
+			cursor = next
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			fmt.Fprintf(stderr, "ship: final drain: %v; undelivered records remain in %s\n", err, inputPath)
+		}
+	case <-ctx.Done():
+		fmt.Fprintf(stderr, "ship: final drain stopped after %s; undelivered records remain in %s\n", timeout, inputPath)
+	}
+	return 0
+}
+
+func shipCursorMoved(before, after shipCursor) bool {
+	return before.checkpoint.FileID != after.checkpoint.FileID ||
+		before.checkpoint.Offset != after.checkpoint.Offset ||
+		before.rotationEOFID != after.rotationEOFID ||
+		before.rotationEOFOffset != after.rotationEOFOffset
 }
 
 func shipRetryDelay(base time.Duration, failures int) time.Duration {
@@ -286,6 +339,17 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 		if ctx.Err() != nil {
 			return cursor, nil
 		}
+		moved, err := reanchorShipStart(inputPath, &cursor)
+		if err != nil {
+			return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
+		}
+		if moved {
+			cursor.pending = true
+			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
+				return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
+			}
+			cursor.pending = false
+		}
 		batch, err := readShipBatch(inputPath, cursor.checkpoint, maxBytes)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -302,6 +366,9 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 				cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)
 				cursor.rotationEOFID = ""
 				cursor.rotationEOFOffset = 0
+				if err := markShipSegmentsPassed(inputPath, &cursor.checkpoint, true); err != nil {
+					return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
+				}
 			}
 			cursor.pending = true
 			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
@@ -363,6 +430,9 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 					} else {
 						cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, nextID, 0, nil)
 						cursor.checkpoint.DrainedFileIDs = drained
+					}
+					if err := markShipSegmentsPassed(inputPath, &cursor.checkpoint, nextID == ""); err != nil {
+						return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
 					}
 					cursor.pending = true
 					cursor.rotationEOFID = ""
@@ -567,6 +637,10 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 		}
 		candidatePath := filepath.Join(dir, entry.Name())
 		candidate, err := openShipInput(candidatePath)
+		if errors.Is(err, os.ErrNotExist) {
+			// Pruned since the directory was read.
+			continue
+		}
 		if err != nil {
 			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
 			continue
@@ -614,20 +688,21 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 }
 
 type rotatedShipCandidate struct {
-	name    string
-	fileID  string
-	modTime time.Time
+	name      string
+	fileID    string
+	drainedID string
+	modTime   time.Time
 }
 
-// nextRotatedShipFileID returns the oldest retained numbat record file that has
-// not already been drained. This keeps a long outage spanning several rotations
-// from jumping directly from the oldest retained file to the active file.
-func nextRotatedShipFileID(activePath string, drained []string, currentModTime time.Time) (string, error) {
+// retainedShipSegments lists the retained numbat record files rotated from
+// activePath, oldest first. Candidates that cannot be inspected are reported in
+// the error alongside the ones that could.
+func retainedShipSegments(activePath string) ([]rotatedShipCandidate, error) {
 	dir := filepath.Dir(activePath)
 	base := filepath.Base(activePath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var candidates []rotatedShipCandidate
 	var candidateErr error
@@ -640,6 +715,10 @@ func nextRotatedShipFileID(activePath string, drained []string, currentModTime t
 		}
 		candidatePath := filepath.Join(dir, entry.Name())
 		candidate, err := openShipInput(candidatePath)
+		if errors.Is(err, os.ErrNotExist) {
+			// Pruned since the directory was read.
+			continue
+		}
 		if err != nil {
 			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
 			continue
@@ -656,10 +735,6 @@ func nextRotatedShipFileID(activePath string, drained []string, currentModTime t
 			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
 			continue
 		}
-		if containsShipFileID(drained, candidateDrainedID) {
-			_ = candidate.Close()
-			continue
-		}
 		valid, err := isShipRecordFile(candidate)
 		info, statErr := candidate.Stat()
 		_ = candidate.Close()
@@ -667,15 +742,9 @@ func nextRotatedShipFileID(activePath string, drained []string, currentModTime t
 			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, errors.Join(err, statErr)))
 			continue
 		}
-		// A retained file older than the segment just drained is a backup or
-		// duplicate, not the next rotation. Equal timestamps remain eligible so
-		// coarse filesystems favor replay over skipping a segment.
-		if valid && !info.ModTime().Before(currentModTime) {
-			candidates = append(candidates, rotatedShipCandidate{name: entry.Name(), fileID: candidateID, modTime: info.ModTime()})
+		if valid {
+			candidates = append(candidates, rotatedShipCandidate{name: entry.Name(), fileID: candidateID, drainedID: candidateDrainedID, modTime: info.ModTime()})
 		}
-	}
-	if len(candidates) == 0 {
-		return "", candidateErr
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].modTime.Equal(candidates[j].modTime) {
@@ -683,7 +752,23 @@ func nextRotatedShipFileID(activePath string, drained []string, currentModTime t
 		}
 		return candidates[i].modTime.Before(candidates[j].modTime)
 	})
-	return candidates[0].fileID, nil
+	return candidates, candidateErr
+}
+
+// nextRotatedShipFileID returns the oldest retained numbat record file that has
+// not already been drained. This keeps a long outage spanning several rotations
+// from jumping directly from the oldest retained file to the active file.
+func nextRotatedShipFileID(activePath string, drained []string, currentModTime time.Time) (string, error) {
+	candidates, candidateErr := retainedShipSegments(activePath)
+	for _, candidate := range candidates {
+		// A retained file older than the segment just drained is a backup or
+		// duplicate, not the next rotation. Equal timestamps remain eligible so
+		// coarse filesystems favor replay over skipping a segment.
+		if !containsShipFileID(drained, candidate.drainedID) && !candidate.modTime.Before(currentModTime) {
+			return candidate.fileID, nil
+		}
+	}
+	return "", candidateErr
 }
 
 func shipBatch(factory shipSinkFactory, blob []byte) error {
@@ -793,8 +878,16 @@ func validShipCheckpoint(cp shipCheckpoint, destination string) bool {
 	if cp.Version != shipStateVersion || cp.Offset < 0 || cp.DestinationSHA256 != destination {
 		return false
 	}
-	if len(cp.DrainedFileIDs) > 1024 {
+	if len(cp.DrainedFileIDs) > maxShipDrainedFileIDs || len(cp.PassedFileIDs) > maxShipDrainedFileIDs {
 		return false
+	}
+	if cp.PassedFileIDs != nil && (cp.Offset != 0 || cp.GuardBytes != 0) {
+		return false
+	}
+	for _, id := range cp.PassedFileIDs {
+		if id == "" {
+			return false
+		}
 	}
 	seenFileIDs := make(map[string]struct{}, len(cp.DrainedFileIDs))
 	for _, id := range cp.DrainedFileIDs {

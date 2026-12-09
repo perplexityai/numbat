@@ -416,6 +416,12 @@ IDs so receivers can deduplicate it.
 --output SINK                record sink: stdout, file, or http
                              (repeatable; default stdout; stdout cannot be combined)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -527,6 +533,9 @@ The default state file is `<input-file>.ship-state`; override it with
 On rotation, `ship` drains retained, same-directory record files before moving
 to the active file. Keep rotations uncompressed until the state reaches the new
 active file; a segment deleted during an outage cannot be recovered.
+Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
+`<output-file>.<unix-nanoseconds>` names that `ship` drains in order; set
+`--output-file-keep` high enough to cover the longest delivery outage.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.
 
@@ -566,7 +575,11 @@ contract and environment-only secrets. Failed delivery retries use exponential
 backoff with jitter. `ship` runs until SIGINT or SIGTERM; an in-flight request
 is bounded by `--http-timeout`. During adaptive delivery, a successful in-flight
 request is checkpointed before shutdown, and no further split request starts
-after cancellation is observed.
+after cancellation is observed. After the signal, `ship` makes one final pass
+over the rotated backlog and the active file for up to 20 seconds, so records
+written since the last poll are delivered before it exits; a request still in
+flight at that deadline is not checkpointed and is sent again on the next
+start. A second SIGINT or SIGTERM terminates `ship` at once.
 
 ## hook
 
@@ -643,6 +656,15 @@ below.
                              caller that abandons a response must restart
                              the process. Unavailable for agents with
                              exit-code denials.
+--listen PATH                with --stream, serve the same line protocol on
+                             each connection to a Unix socket at PATH instead
+                             of stdin. Connections are served concurrently;
+                             payload handling is serialized. The socket is
+                             created with mode 0600, a stale socket at PATH
+                             is replaced, and any other file is refused.
+                             SIGINT or SIGTERM stops accepting, waits up to
+                             8 seconds for in-flight exchanges, removes the
+                             socket, and exits 0.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;
@@ -651,6 +673,12 @@ below.
                              (repeatable; default stdout; stdout cannot be combined
                              and is unavailable in enforce mode)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -954,8 +982,8 @@ above document additional scan and timeline conditions.
 
 - `collect` exits `0` after a graceful signal-driven shutdown and `1` for an
   initialization, listener, server, or sink failure.
-- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`,
-  even while delivery is stalled; setup, lock, or state failures return `1`, and
+- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`
+  after the final pass, even while delivery is stalled; setup, lock, or state failures return `1`, and
   invalid CLI configuration returns `2`.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's
@@ -963,3 +991,6 @@ above document additional scan and timeline conditions.
   With `--stream` it returns `1` for rules that fail to load or compile at
   startup, a failed payload read or response write, an agent with exit-code
   denials, and, after answering, a payload whose handling panicked.
+  With `--listen`, a read, write, or panic ends only that connection; the
+  server returns `1` for `--listen` without `--stream`, startup rule failures,
+  or a socket it cannot bind, and `0` after a signal-driven shutdown.

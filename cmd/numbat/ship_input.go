@@ -30,8 +30,66 @@ func resumeOldestUndrainedRotated(inputPath string, cursor *shipCursor, stderr i
 	cursor.checkpoint.DrainedFileIDs = drained
 	cursor.rotationEOFID = ""
 	cursor.rotationEOFOffset = 0
+	if err := markShipSegmentsPassed(inputPath, &cursor.checkpoint, false); err != nil {
+		return false, err
+	}
 	fmt.Fprintf(stderr, "ship: re-anchored to %s in the retained rotation backlog; records may be delivered again\n", nextID)
 	return true, nil
+}
+
+// markShipSegmentsPassed records, on an offset-0 checkpoint, the retained
+// segments ordered before its file: every segment for the active file, and
+// for a rotated segment those with strictly older timestamps. Equal timestamps
+// stay unmarked so coarse filesystems favor replay over skipping a segment.
+func markShipSegmentsPassed(inputPath string, cp *shipCheckpoint, active bool) error {
+	candidates, err := retainedShipSegments(inputPath)
+	if err != nil {
+		return err
+	}
+	var target *rotatedShipCandidate
+	for i := range candidates {
+		if candidates[i].fileID == cp.FileID {
+			target = &candidates[i]
+		}
+	}
+	passed := []string{}
+	for _, candidate := range candidates {
+		// A segment already gone passes nothing, which can replay retained
+		// segments but never skips one.
+		if active || (target != nil && candidate.modTime.Before(target.modTime)) {
+			passed = append(passed, candidate.drainedID)
+		}
+	}
+	if len(passed) > maxShipDrainedFileIDs {
+		passed = passed[len(passed)-maxShipDrainedFileIDs:]
+	}
+	cp.PassedFileIDs = passed
+	return nil
+}
+
+// reanchorShipStart moves an offset-0 checkpoint without a content guard to
+// the oldest retained segment it has neither drained nor passed. Only rotation
+// of the checkpointed file adds such a segment, so the file's records now
+// start there even when a newer file reuses the checkpointed identity.
+func reanchorShipStart(inputPath string, cursor *shipCursor) (bool, error) {
+	cp := cursor.checkpoint
+	if cp.FileID == "" || cp.Offset != 0 || cp.GuardBytes != 0 || cp.PassedFileIDs == nil {
+		return false, nil
+	}
+	known := append(append([]string(nil), cp.DrainedFileIDs...), cp.PassedFileIDs...)
+	nextID, err := nextRotatedShipFileID(inputPath, known, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	if nextID == "" || nextID == cp.FileID {
+		return false, nil
+	}
+	drained := append([]string(nil), cp.DrainedFileIDs...)
+	cursor.checkpoint = newShipCheckpoint(cp.DestinationSHA256, nextID, 0, nil)
+	cursor.checkpoint.DrainedFileIDs = drained
+	cursor.rotationEOFID = ""
+	cursor.rotationEOFOffset = 0
+	return true, markShipSegmentsPassed(inputPath, &cursor.checkpoint, false)
 }
 
 func isShipRecordFile(f *os.File) (bool, error) {

@@ -119,9 +119,14 @@ source-exposed Pi, OpenCode, and Kilo reasoning; hidden model chain-of-thought i
 not reconstructed. Repeat
 `--output file --output http --http-url URL` to keep the file and also attempt
 direct HTTP delivery. Direct HTTP alone is not durable: it has bounded in-memory
-buffering, but no disk spool. numbat does not rotate output files itself; for
-long-running all-event streams, let your log forwarder or OS retention policy
-manage the file. Hook HTTP requests use a five-second timeout by default; change
+buffering, but no disk spool. On Unix, `numbat hook` and `numbat collect` can
+rotate the output file by size: `--output-file-max-bytes N` renames it to
+`<output-file>.<unix-nanoseconds>` once it reaches N bytes and keeps the newest
+`--output-file-keep K` (default 4) rotated files, logging each deletion to
+stderr. Writers sharing one file coordinate with `flock`, so several numbat
+processes may append to and rotate the same path. Without the flag (default
+0), numbat never rotates; let your log forwarder or OS retention policy manage
+the file. Hook HTTP requests use a five-second timeout by default; change
 it with `--http-timeout`. Agents normally wait for the callback process to exit,
 so direct HTTP adds request latency on the hook path. HTTP auth secrets are never
 written into hook settings;

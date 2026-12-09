@@ -1,0 +1,407 @@
+//go:build unix
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/perplexityai/numbat/internal/output"
+)
+
+func rotatingTestSink(t *testing.T, path string, maxBytes int64) output.Sink {
+	t.Helper()
+	sink, err := buildSink(sinkConfig{
+		modes:        []string{outputModeFile},
+		defaultMode:  outputModeStdout,
+		file:         path,
+		appendFile:   true,
+		fileMaxBytes: maxBytes,
+		fileKeep:     1000,
+		rotationLog:  io.Discard,
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+	return sink
+}
+
+// ship must deliver every record exactly once and in write order when two
+// rotating writers share the input, whether it drains between rotations or
+// after an outage that leaves several segments behind.
+func TestShipDeliversRotatedOutputInOrder(t *testing.T) {
+	for name, drainEvery := range map[string]int{"draining between writes": 7, "after an outage": 0} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			inputPath := filepath.Join(dir, "records.ndjson")
+			statePath := inputPath + ".ship-state"
+			writers := []output.Sink{rotatingTestSink(t, inputPath, 400), rotatingTestSink(t, inputPath, 400)}
+			sink := newFlakySink()
+			defer sink.srv.Close()
+			sink.healthy.Store(true)
+			factory := newSinkFactory(sink.srv.URL)
+			cursor := newTestShipCursor()
+			drain := func() {
+				t.Helper()
+				var err error
+				if cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			const records = 120
+			var want []string
+			for i := range records {
+				line := fmt.Sprintf(`{"record_type":"event","event_id":"r-%03d"}`, i)
+				want = append(want, line)
+				if _, err := writers[i%2].Write([]byte(line + "\n")); err != nil {
+					t.Fatal(err)
+				}
+				if drainEvery > 0 && i%drainEvery == 0 {
+					drain()
+				}
+			}
+			segments, err := filepath.Glob(inputPath + ".*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(segments) < 5 {
+				t.Fatalf("segments = %v, want several rotations", segments)
+			}
+			for pass := 0; pass < 4*len(segments)+4 && sink.uniqueDelivered() < records; pass++ {
+				drain()
+			}
+			var got []string
+			for _, line := range sink.deliveredLines() {
+				got = append(got, string(line))
+			}
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("delivered %d records, want %d in write order:\ngot  %v\nwant %v", len(got), len(want), got, want)
+			}
+		})
+	}
+}
+
+func TestOutputFileRotationDefaultLeavesFileWhole(t *testing.T) {
+	args, records := listenArgs(t)
+	for range 3 {
+		if code := run(args, strings.NewReader(listenDenyPayload), io.Discard, io.Discard); code != 0 {
+			t.Fatalf("exit = %d", code)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Dir(records))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, filepath.Base(records)+".") {
+			t.Errorf("unexpected rotation %s with --output-file-max-bytes unset", name)
+		}
+	}
+	if got := len(readHookRecords(t, records)); got < 3 {
+		t.Errorf("records = %d, want every invocation's records in one file", got)
+	}
+}
+
+func TestOutputFileRotationFlags(t *testing.T) {
+	hookArgs, records := listenArgs(t)
+	for name, tc := range map[string]struct {
+		args []string
+		code int
+		want string
+	}{
+		"collect keep without file": {[]string{"collect", "--output-file-keep", "2"}, 2, "collect: --output-file-keep is only valid when --output includes file"},
+		"collect negative size":     {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "-1"}, 2, "collect: --output-file-max-bytes must be non-negative, got -1"},
+		"collect zero keep":         {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "10", "--output-file-keep", "0"}, 2, "collect: --output-file-keep must be at least 1, got 0"},
+		"hook negative size":        {append(append([]string(nil), hookArgs...), "--output-file-max-bytes", "-1"), 0, "hook: --output-file-max-bytes must be non-negative"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errb bytes.Buffer
+			if code := run(tc.args, strings.NewReader(listenAllowPayload), &out, &errb); code != tc.code {
+				t.Errorf("exit = %d, want %d; stderr=%q", code, tc.code, errb.String())
+			}
+			if !strings.HasPrefix(errb.String(), tc.want+"\n") {
+				t.Errorf("stderr = %q, want prefix %q", errb.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestHookOutputFileRotates(t *testing.T) {
+	args, records := listenArgs(t)
+	args = append(args, "--output-file-max-bytes", "1", "--output-file-keep", "2")
+	var errb bytes.Buffer
+	for range 4 {
+		if code := run(args, strings.NewReader(listenDenyPayload), io.Discard, &errb); code != 0 {
+			t.Fatalf("exit = %d; stderr=%q", code, errb.String())
+		}
+	}
+	segments, err := filepath.Glob(records + ".*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 2 {
+		t.Errorf("segments = %v, want the newest 2", segments)
+	}
+	lines := strings.Split(strings.TrimSuffix(errb.String(), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("stderr = %q, want a line per deleted segment", errb.String())
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "file sink: removed rotated file "+records+".") {
+			t.Errorf("stderr line = %q", line)
+		}
+	}
+}
+
+// readRetainedRecords returns the records still on disk for inputPath, oldest
+// rotated segment first and the active file last.
+func readRetainedRecords(t *testing.T, inputPath string) []string {
+	t.Helper()
+	segments, err := filepath.Glob(inputPath + ".*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, segment := range segments {
+		if suffix := strings.TrimPrefix(segment, inputPath+"."); strings.Trim(suffix, "0123456789") == "" {
+			paths = append(paths, segment)
+		}
+	}
+	sort.Strings(paths)
+	var lines []string
+	for _, path := range append(paths, inputPath) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(b), "\n"), "\n") {
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+	}
+	return lines
+}
+
+// When writers rotate and prune past ship during a delivery outage, ship must
+// resume at the oldest surviving segment once the sink recovers, deliver every
+// surviving record once and in order, and keep following new records. The new
+// active file usually reuses the inode of the segment pruned just before it,
+// so a checkpoint that names a file only by identity must not match it.
+func TestShipResumesOldestSurvivorAfterPrunePastCheckpoint(t *testing.T) {
+	for name, drainDuringOutage := range map[string]bool{"ship polling during the outage": true, "ship idle during the outage": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			inputPath := filepath.Join(dir, "records.ndjson")
+			statePath := inputPath + ".ship-state"
+			const keep = 4
+			newWriter := func() output.Sink {
+				sink, err := buildSink(sinkConfig{
+					modes: []string{outputModeFile}, defaultMode: outputModeStdout, file: inputPath,
+					appendFile: true, fileMaxBytes: 400, fileKeep: keep, rotationLog: io.Discard,
+				}, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = sink.Close() })
+				return sink
+			}
+			writers := []output.Sink{newWriter(), newWriter()}
+			sink := newFlakySink()
+			defer sink.srv.Close()
+			sink.healthy.Store(true)
+			factory := newSinkFactory(sink.srv.URL)
+			cursor := newTestShipCursor()
+			drain := func() error {
+				var err error
+				cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+				return err
+			}
+			next := 0
+			write := func(n int) {
+				t.Helper()
+				for range n {
+					line := fmt.Sprintf(`{"record_type":"event","event_id":"r-%04d"}`, next)
+					if _, err := writers[next%2].Write([]byte(line + "\n")); err != nil {
+						t.Fatal(err)
+					}
+					next++
+				}
+			}
+			drainUntil := func(want int) {
+				t.Helper()
+				for pass := 0; pass < 64 && len(sink.deliveredLines()) < want; pass++ {
+					if err := drain(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Extra passes catch replays past the expected count.
+				for range 4 {
+					if err := drain(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			// Catch up completely: the last write rotates, so ship ends on an
+			// empty active file at offset 0.
+			write(20)
+			for info, err := os.Stat(inputPath); err != nil || info.Size() > 0; info, err = os.Stat(inputPath) {
+				write(1)
+			}
+			drainUntil(next)
+			if got := len(sink.deliveredLines()); got != next {
+				t.Fatalf("before the outage delivered %d records, want %d", got, next)
+			}
+			delivered := len(sink.deliveredLines())
+
+			// Outage: enough rotations to prune every segment ship has seen.
+			sink.healthy.Store(false)
+			for range 6 * keep {
+				write(5)
+				if drainDuringOutage {
+					_ = drain()
+				}
+			}
+			survivors := readRetainedRecords(t, inputPath)
+			// Restart ship from its persisted state as the sink recovers.
+			var err error
+			if cursor, err = readShipCursor(statePath, testShipDestination); err != nil {
+				t.Fatal(err)
+			}
+			sink.healthy.Store(true)
+			drainUntil(delivered + len(survivors))
+			var got []string
+			for _, line := range sink.deliveredLines()[delivered:] {
+				got = append(got, string(line))
+			}
+			if strings.Join(got, "\n") != strings.Join(survivors, "\n") {
+				t.Fatalf("after recovery delivered %d records, want the %d survivors in order:\ngot  %v\nwant %v", len(got), len(survivors), got, survivors)
+			}
+
+			// ship keeps following the active file afterwards.
+			before := len(sink.deliveredLines())
+			start := next
+			write(3)
+			drainUntil(before + 3)
+			var tail []string
+			for _, line := range sink.deliveredLines()[before:] {
+				tail = append(tail, string(line))
+			}
+			var wantTail []string
+			for i := start; i < next; i++ {
+				wantTail = append(wantTail, fmt.Sprintf(`{"record_type":"event","event_id":"r-%04d"}`, i))
+			}
+			if strings.Join(tail, "\n") != strings.Join(wantTail, "\n") {
+				t.Fatalf("after catching up delivered %v, want %v", tail, wantTail)
+			}
+		})
+	}
+}
+
+// An empty passed-segment list must survive a restart: it still guards an
+// offset-0 checkpoint, unlike state written before the list existed.
+func TestShipStateKeepsEmptyPassedSegments(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "records.ndjson.ship-state")
+	cp := newShipCheckpoint(testShipDestination, "fe:1", 0, nil)
+	cp.PassedFileIDs = []string{}
+	if err := writeShipCheckpoint(statePath, cp); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := readShipCursor(statePath, testShipDestination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.resetReason != "" || cursor.checkpoint.PassedFileIDs == nil {
+		t.Fatalf("reloaded checkpoint = %+v (reset %q), want an empty passed list", cursor.checkpoint, cursor.resetReason)
+	}
+}
+
+// A shutdown signal must not strand records written since the last poll:
+// ship drains the rotated backlog and the active file before it exits, and a
+// restart sends nothing again.
+func TestShipDrainsBeforeExitOnShutdown(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+	writer := rotatingTestSink(t, inputPath, 400)
+	var want []string
+	for i := range 40 {
+		line := fmt.Sprintf(`{"record_type":"event","event_id":"s-%03d"}`, i)
+		want = append(want, line)
+		if _, err := writer.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if segments, err := filepath.Glob(inputPath + ".*[0-9]"); err != nil || len(segments) < 2 {
+		t.Fatalf("segments = %v (%v), want several rotations", segments, err)
+	}
+	sink := newFlakySink()
+	sink.healthy.Store(true)
+	defer sink.srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for run := range 2 {
+		if code := runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(sink.srv.URL), io.Discard); code != 0 {
+			t.Fatalf("run %d: runShipLoop returned %d", run, code)
+		}
+		var got []string
+		for _, line := range sink.deliveredLines() {
+			got = append(got, string(line))
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("run %d: delivered %d records before exit, want all %d once in write order:\ngot  %v", run, len(got), len(want), got)
+		}
+	}
+}
+
+// The final drain is bounded: a request that hangs past the deadline does not
+// hold ship open, and its batch is left unacknowledged for the next start.
+func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+	size := writeSpool(t, inputPath, "late", 3)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+	}))
+	defer srv.Close()
+	start := time.Now()
+	var stderr bytes.Buffer
+	if code := finishShip(inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), 100*time.Millisecond, &stderr); code != 0 {
+		t.Fatalf("finishShip returned %d", code)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("finishShip took %s, want it to stop at the deadline", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "final drain stopped after 100ms") {
+		t.Fatalf("stderr = %q, want the deadline reported", stderr.String())
+	}
+	if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset != 0 {
+		t.Fatalf("checkpoint offset = %d after the deadline, want the hung batch unacknowledged", cursor.checkpoint.Offset)
+	}
+	close(release)
+	// Let the abandoned pass finish before the temporary directory is removed.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset == size {
+			return
+		}
+	}
+	t.Fatalf("abandoned pass never acknowledged the released batch")
+}

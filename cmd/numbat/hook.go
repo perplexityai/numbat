@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -62,6 +63,8 @@ func hookUsage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   numbat hook EVENT --agent NAME [output flags]  handle one live integration callback
   numbat hook EVENT --agent NAME --stream        handle one callback per stdin line
+  numbat hook EVENT --agent NAME --stream --listen PATH
+                                                 serve that protocol on a Unix socket
   numbat hook install --agent NAME|all           install numbat's live integrations
   numbat hook uninstall --agent NAME|all         remove numbat-owned live integrations
   numbat hook status [--agent NAME|all]          inspect numbat-owned configuration
@@ -101,6 +104,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	var outputValues multiFlag
 	fs.Var(&outputValues, "output", outputFlagHelp(outputModeStdout)+"; stdout mode writes records to hook stderr and is unavailable in enforce mode")
 	outputFile := fs.String("output-file", "", "destination path (required when --output includes file)")
+	outputFileMaxBytes := fs.Int64("output-file-max-bytes", 0, outputFileMaxBytesHelp)
+	outputFileKeep := fs.Int("output-file-keep", defaultOutputFileKeep, outputFileKeepHelp)
 	httpURL := fs.String("http-url", "", "ingest URL (required when --output includes http)")
 	httpBatch := fs.Int("http-batch-size", 500, "records per HTTP POST")
 	httpTimeout := fs.Duration("http-timeout", defaultHookHTTPTimeout, "HTTP request timeout")
@@ -113,13 +118,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	_ = fs.String("installed-by", "", "provenance marker set by hook install (ignored at runtime)")
 	stateDB := fs.String("state-db", "", "bbolt file holding live sequence-window state (default $HOME/.numbat/state.db)")
 	streamFlag := fs.Bool("stream", false, "handle each stdin line as one EVENT payload and write one response line per input line")
+	listenPath := fs.String("listen", "", "with --stream, serve the stream protocol on each connection to a Unix socket at `PATH` instead of stdin")
 	// Enforcement blocks only a rule marked enforce=true after its decision path
 	// completes cleanly. Unavailable correlation state affects sequence rules only.
 	enforceFlag := fs.Bool("enforce", false, "enforce mode: deny supported pre-action requests when a rule marked enforce=true matches (opt-in; default is monitor: detection-only, never blocks)")
 	var rf ruleFlags
 	rf.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules]")
+		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules] [--stream [--listen PATH]]")
 		printHTTPAuthEnvHelp(stderr, false)
 		fs.PrintDefaults()
 	}
@@ -168,11 +174,25 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		return 0
 	}
+	if *outputFileMaxBytes < 0 {
+		fmt.Fprintln(stderr, "hook: --output-file-max-bytes must be non-negative")
+		return 0
+	}
 	lc, err := hook.ResolveLifecycle(*agentFlag, event)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		fs.Usage()
 		return 0
+	}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if listenSet && !*streamFlag {
+		fmt.Fprintln(stderr, "hook: --listen requires --stream")
+		return 1
+	}
+	if listenSet && strings.TrimSpace(*listenPath) == "" {
+		fmt.Fprintln(stderr, "hook: --listen requires a socket path")
+		return 1
 	}
 	if *streamFlag && hook.DenyUsesExitCode(*agentFlag) {
 		fmt.Fprintf(stderr, "hook: --stream does not support --agent %s\n", *agentFlag)
@@ -192,6 +212,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		stateDB:          *stateDB,
 		modes:            outputValues,
 		file:             *outputFile,
+		fileMaxBytes:     *outputFileMaxBytes,
+		fileKeep:         *outputFileKeep,
 		httpURL:          *httpURL,
 		httpBatch:        *httpBatch,
 		httpTO:           *httpTimeout,
@@ -218,7 +240,19 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 1
 	}
-	frames := bufio.NewReaderSize(stdin, maxHookStdin+1)
+	if *listenPath != "" {
+		return opts.listen(*listenPath, stderr)
+	}
+	return opts.serveStream(stdin, stdout, stderr, nil)
+}
+
+// serveStream answers each newline-terminated payload from r with exactly one
+// response line on w, in order, until r reaches EOF. It serves both stdin and
+// each --listen connection. evaluate, when non-nil, serializes only payload
+// handling; reads and writes stay outside it so one slow peer cannot stall
+// another connection's I/O.
+func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, evaluate *sync.Mutex) int {
+	frames := bufio.NewReaderSize(r, maxHookStdin+1)
 	oversized := false
 	for {
 		frame, err := frames.ReadSlice('\n')
@@ -231,8 +265,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		if !oversized {
 			var response bytes.Buffer
-			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-			if _, err := stdout.Write(response.Bytes()); err != nil {
+			code := func() int {
+				if evaluate != nil {
+					evaluate.Lock()
+					defer evaluate.Unlock()
+				}
+				return opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+			}()
+			if _, err := w.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
 			}
@@ -331,6 +371,8 @@ type hookOptions struct {
 	stateDB          string
 	modes            []string
 	file             string
+	fileMaxBytes     int64
+	fileKeep         int
 	httpURL          string
 	httpBatch        int
 	httpTO           time.Duration
@@ -349,11 +391,14 @@ type hookOptions struct {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	var httpFlagsSet []string
+	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
 			if httpOnlyFlags[f.Name] {
 				httpFlagsSet = append(httpFlagsSet, f.Name)
+			}
+			if fileOnlyFlags[f.Name] {
+				fileFlagsSet = append(fileFlagsSet, f.Name)
 			}
 		})
 	}
@@ -385,7 +430,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		httpFlagsSet:  httpFlagsSet,
 		// A hook fires a fresh process per agent event; records must accumulate
 		// into the durable file, not truncate it on each invocation.
-		appendFile: true,
+		appendFile:   true,
+		fileMaxBytes: opts.fileMaxBytes,
+		fileKeep:     opts.fileKeep,
+		fileFlagsSet: fileFlagsSet,
+		rotationLog:  stderr,
 	}, stderr)
 	if err != nil {
 		return false, "", "", err
