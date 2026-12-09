@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -62,6 +63,8 @@ func hookUsage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   numbat hook EVENT --agent NAME [output flags]  handle one live integration callback
   numbat hook EVENT --agent NAME --stream        handle one callback per stdin line
+  numbat hook EVENT --agent NAME --stream --listen PATH
+                                                 serve that protocol on a Unix socket
   numbat hook install --agent NAME|all           install numbat's live integrations
   numbat hook uninstall --agent NAME|all         remove numbat-owned live integrations
   numbat hook status [--agent NAME|all]          inspect numbat-owned configuration
@@ -113,13 +116,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	_ = fs.String("installed-by", "", "provenance marker set by hook install (ignored at runtime)")
 	stateDB := fs.String("state-db", "", "bbolt file holding live sequence-window state (default $HOME/.numbat/state.db)")
 	streamFlag := fs.Bool("stream", false, "handle each stdin line as one EVENT payload and write one response line per input line")
+	listenPath := fs.String("listen", "", "with --stream, serve the stream protocol on each connection to a Unix socket at `PATH` instead of stdin")
 	// Enforcement blocks only a rule marked enforce=true after its decision path
 	// completes cleanly. Unavailable correlation state affects sequence rules only.
 	enforceFlag := fs.Bool("enforce", false, "enforce mode: deny supported pre-action requests when a rule marked enforce=true matches (opt-in; default is monitor: detection-only, never blocks)")
 	var rf ruleFlags
 	rf.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules]")
+		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules] [--stream [--listen PATH]]")
 		printHTTPAuthEnvHelp(stderr, false)
 		fs.PrintDefaults()
 	}
@@ -174,6 +178,16 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		fs.Usage()
 		return 0
 	}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if listenSet && !*streamFlag {
+		fmt.Fprintln(stderr, "hook: --listen requires --stream")
+		return 1
+	}
+	if listenSet && strings.TrimSpace(*listenPath) == "" {
+		fmt.Fprintln(stderr, "hook: --listen requires a socket path")
+		return 1
+	}
 	if *streamFlag && hook.DenyUsesExitCode(*agentFlag) {
 		fmt.Fprintf(stderr, "hook: --stream does not support --agent %s\n", *agentFlag)
 		return 1
@@ -218,7 +232,19 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 1
 	}
-	frames := bufio.NewReaderSize(stdin, maxHookStdin+1)
+	if *listenPath != "" {
+		return opts.listen(*listenPath, stderr)
+	}
+	return opts.serveStream(stdin, stdout, stderr, nil)
+}
+
+// serveStream answers each newline-terminated payload from r with exactly one
+// response line on w, in order, until r reaches EOF. It serves both stdin and
+// each --listen connection. evaluate, when non-nil, serializes only payload
+// handling; reads and writes stay outside it so one slow peer cannot stall
+// another connection's I/O.
+func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, evaluate *sync.Mutex) int {
+	frames := bufio.NewReaderSize(r, maxHookStdin+1)
 	oversized := false
 	for {
 		frame, err := frames.ReadSlice('\n')
@@ -231,8 +257,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		if !oversized {
 			var response bytes.Buffer
-			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-			if _, err := stdout.Write(response.Bytes()); err != nil {
+			code := func() int {
+				if evaluate != nil {
+					evaluate.Lock()
+					defer evaluate.Unlock()
+				}
+				return opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+			}()
+			if _, err := w.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
 			}

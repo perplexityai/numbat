@@ -643,6 +643,15 @@ below.
                              caller that abandons a response must restart
                              the process. Unavailable for agents with
                              exit-code denials.
+--listen PATH                with --stream, serve the same line protocol on
+                             each connection to a Unix socket at PATH instead
+                             of stdin. Connections are served concurrently;
+                             payload handling is serialized. The socket is
+                             created with mode 0600, a stale socket at PATH
+                             is replaced, and any other file is refused.
+                             SIGINT or SIGTERM stops accepting, waits up to
+                             8 seconds for in-flight exchanges, removes the
+                             socket, and exits 0.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;
@@ -963,3 +972,6 @@ above document additional scan and timeline conditions.
   With `--stream` it returns `1` for rules that fail to load or compile at
   startup, a failed payload read or response write, an agent with exit-code
   denials, and, after answering, a payload whose handling panicked.
+  With `--listen`, a read, write, or panic ends only that connection; the
+  server returns `1` for `--listen` without `--stream`, startup rule failures,
+  or a socket it cannot bind, and `0` after a signal-driven shutdown.
