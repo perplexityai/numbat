@@ -65,6 +65,26 @@ type sinkConfig struct {
 	// parent directory. Live hook and collector paths set it so records
 	// accumulate; scan leaves it false for a fresh output file per run.
 	appendFile bool
+	// fileMaxBytes > 0 rotates the append-mode file at that size, keeping
+	// fileKeep rotated segments. fileFlagsSet names the file-only flags the
+	// operator passed, like httpFlagsSet. rotationLog receives prune lines.
+	fileMaxBytes int64
+	fileKeep     int
+	fileFlagsSet []string
+	rotationLog  io.Writer
+}
+
+// Rotation flags shared by the long-running append writers.
+const (
+	outputFileMaxBytesHelp = "rotate the output file once it reaches N bytes, to <output-file>.<unix-nanoseconds> (0 never rotates)"
+	outputFileKeepHelp     = "rotated output files to keep when --output-file-max-bytes is set; older ones are deleted"
+	defaultOutputFileKeep  = 4
+)
+
+// fileOnlyFlags are rejected unless the output includes file.
+var fileOnlyFlags = map[string]bool{
+	"output-file-max-bytes": true,
+	"output-file-keep":      true,
 }
 
 // httpOnlyFlags are the flags that only have meaning when the output includes
@@ -103,6 +123,19 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 	}
 	if !sel.file && cfg.file != "" {
 		return nil, fmt.Errorf("--output-file is only valid when --output includes file")
+	}
+	if !sel.file {
+		for _, name := range cfg.fileFlagsSet {
+			if fileOnlyFlags[name] {
+				return nil, fmt.Errorf("--%s is only valid when --output includes file", name)
+			}
+		}
+	}
+	if cfg.fileMaxBytes < 0 {
+		return nil, fmt.Errorf("--output-file-max-bytes must be non-negative, got %d", cfg.fileMaxBytes)
+	}
+	if cfg.fileMaxBytes > 0 && cfg.fileKeep < 1 {
+		return nil, fmt.Errorf("--output-file-keep must be at least 1, got %d", cfg.fileKeep)
 	}
 	if !sel.http && cfg.httpURL != "" {
 		return nil, fmt.Errorf("--http-url is only valid when --output includes http")
@@ -167,7 +200,17 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 
 	var sinks []output.Sink
 	if sel.file {
-		if cfg.appendFile {
+		if cfg.appendFile && cfg.fileMaxBytes > 0 {
+			s, err := output.NewFileSinkAppendRotating(cfg.file, output.FileRotation{
+				MaxBytes: cfg.fileMaxBytes,
+				Keep:     cfg.fileKeep,
+				Log:      cfg.rotationLog,
+			})
+			if err != nil {
+				return nil, err
+			}
+			sinks = append(sinks, s)
+		} else if cfg.appendFile {
 			s, err := output.NewFileSinkAppend(cfg.file)
 			if err != nil {
 				return nil, err

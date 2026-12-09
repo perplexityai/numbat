@@ -1,0 +1,224 @@
+//go:build unix
+
+package output
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func rotateRecord(writer string, i int) []byte {
+	return fmt.Appendf(nil, `{"record_type":"event","writer":%q,"seq":%d}`+"\n", writer, i)
+}
+
+// rotationContents returns the retained segments oldest first, then the
+// active file, as a single NDJSON stream.
+func rotationContents(t *testing.T, path string) (segments []string, all []byte) {
+	t.Helper()
+	files, err := rotatedFiles(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		segments = append(segments, f.path)
+		all = append(all, data...)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return segments, append(all, data...)
+}
+
+func TestFileSinkRotatesAtThreshold(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	record := rotateRecord("a", 0)
+	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: int64(3 * len(record)), Keep: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	for i := range 2 {
+		if _, err := sink.Write(rotateRecord("a", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if segments, _ := rotationContents(t, path); len(segments) != 0 {
+		t.Fatalf("rotated below the threshold: %v", segments)
+	}
+	if _, err := sink.Write(rotateRecord("a", 2)); err != nil {
+		t.Fatal(err)
+	}
+	segments, _ := rotationContents(t, path)
+	if len(segments) != 1 {
+		t.Fatalf("segments = %v, want one at the threshold", segments)
+	}
+	if base := filepath.Base(segments[0]); len(base) != len("records.ndjson.")+19 {
+		t.Errorf("segment name %q, want records.ndjson.<19 digits>", base)
+	}
+	info, err := os.Stat(segments[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Size(), int64(3*len(record)); got != want {
+		t.Errorf("segment size = %d, want %d", got, want)
+	}
+	if info.Mode().Perm() != fileSinkPerm {
+		t.Errorf("segment mode = %o, want %o", info.Mode().Perm(), fileSinkPerm)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+		t.Errorf("active file after rotation: %v, %v; want an empty file", info, err)
+	}
+	if _, err := sink.Write(rotateRecord("a", 3)); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, rotateRecord("a", 3)) {
+		t.Errorf("active file = %q, %v; want only the post-rotation record", data, err)
+	}
+}
+
+func TestFileSinkRotatesOversizedExistingFileFirst(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	old := bytes.Repeat(rotateRecord("old", 0), 4)
+	if err := os.WriteFile(path, old, fileSinkPerm); err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: int64(len(old)), Keep: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	if _, err := sink.Write(rotateRecord("new", 0)); err != nil {
+		t.Fatal(err)
+	}
+	segments, all := rotationContents(t, path)
+	if len(segments) != 1 || !bytes.Equal(all, append(old, rotateRecord("new", 0)...)) {
+		t.Errorf("segments=%v contents=%q", segments, all)
+	}
+}
+
+func TestFileSinkPrunesOldestRotations(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "records.ndjson")
+	unrelated := []string{path + ".ship-state", path + ".bak", path + ".12a"}
+	for _, name := range unrelated {
+		if err := os.WriteFile(name, []byte("x"), fileSinkPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var log strings.Builder
+	record := rotateRecord("a", 0)
+	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: int64(len(record)), Keep: 2, Log: &log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	for i := range 5 {
+		if _, err := sink.Write(rotateRecord("a", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segments, all := rotationContents(t, path)
+	if len(segments) != 2 {
+		t.Fatalf("segments = %v, want the newest 2", segments)
+	}
+	if want := append(rotateRecord("a", 3), rotateRecord("a", 4)...); !bytes.Equal(all, want) {
+		t.Errorf("retained = %q, want records 3 and 4", all)
+	}
+	lines := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("log = %q, want one line per deleted file", log.String())
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "file sink: removed rotated file "+path+".") || !strings.HasSuffix(line, "(keeping newest 2)") {
+			t.Errorf("log line = %q", line)
+		}
+	}
+	for _, name := range unrelated {
+		if _, err := os.Stat(name); err != nil {
+			t.Errorf("pruning touched %s: %v", name, err)
+		}
+	}
+}
+
+// Two sinks model two processes (collect and hook --listen) sharing a path:
+// every record survives exactly once, untorn, and each writer's records stay
+// in order across segments.
+func TestFileSinkRotationTwoWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	const perWriter = 400
+	rot := FileRotation{MaxBytes: 1500, Keep: 1000}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, name := range []string{"collect", "hook"} {
+		sink, err := NewFileSinkAppendRotating(path, rot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer sink.Close()
+			for i := range perWriter {
+				if _, err := sink.Write(rotateRecord(name, i)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	segments, all := rotationContents(t, path)
+	if len(segments) < 10 {
+		t.Fatalf("only %d rotations; the test needs contention across rotations", len(segments))
+	}
+	next := map[string]int{}
+	for _, line := range bytes.Split(bytes.TrimSuffix(all, []byte("\n")), []byte("\n")) {
+		var rec struct {
+			Writer string `json:"writer"`
+			Seq    int    `json:"seq"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatalf("torn record %q: %v", line, err)
+		}
+		if rec.Seq != next[rec.Writer] {
+			t.Fatalf("%s record %d follows %d", rec.Writer, rec.Seq, next[rec.Writer]-1)
+		}
+		next[rec.Writer]++
+	}
+	if next["collect"] != perWriter || next["hook"] != perWriter {
+		t.Fatalf("records = %v, want %d per writer", next, perWriter)
+	}
+	for _, segment := range segments {
+		info, err := os.Stat(segment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() < rot.MaxBytes {
+			t.Errorf("segment %s rotated early at %d bytes", segment, info.Size())
+		}
+	}
+}
+
+func TestFileSinkRotationRejectsInvalidConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	for _, rot := range []FileRotation{{MaxBytes: 0, Keep: 1}, {MaxBytes: 10, Keep: 0}} {
+		if _, err := NewFileSinkAppendRotating(path, rot); err == nil {
+			t.Errorf("%+v accepted", rot)
+		}
+	}
+}

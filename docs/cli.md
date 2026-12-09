@@ -416,6 +416,12 @@ IDs so receivers can deduplicate it.
 --output SINK                record sink: stdout, file, or http
                              (repeatable; default stdout; stdout cannot be combined)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -527,6 +533,9 @@ The default state file is `<input-file>.ship-state`; override it with
 On rotation, `ship` drains retained, same-directory record files before moving
 to the active file. Keep rotations uncompressed until the state reaches the new
 active file; a segment deleted during an outage cannot be recovered.
+Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
+`<output-file>.<unix-nanoseconds>` names that `ship` drains in order; set
+`--output-file-keep` high enough to cover the longest delivery outage.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.
 
@@ -660,6 +669,12 @@ below.
                              (repeatable; default stdout; stdout cannot be combined
                              and is unavailable in enforce mode)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules

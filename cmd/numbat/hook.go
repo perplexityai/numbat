@@ -104,6 +104,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	var outputValues multiFlag
 	fs.Var(&outputValues, "output", outputFlagHelp(outputModeStdout)+"; stdout mode writes records to hook stderr and is unavailable in enforce mode")
 	outputFile := fs.String("output-file", "", "destination path (required when --output includes file)")
+	outputFileMaxBytes := fs.Int64("output-file-max-bytes", 0, outputFileMaxBytesHelp)
+	outputFileKeep := fs.Int("output-file-keep", defaultOutputFileKeep, outputFileKeepHelp)
 	httpURL := fs.String("http-url", "", "ingest URL (required when --output includes http)")
 	httpBatch := fs.Int("http-batch-size", 500, "records per HTTP POST")
 	httpTimeout := fs.Duration("http-timeout", defaultHookHTTPTimeout, "HTTP request timeout")
@@ -172,6 +174,10 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		return 0
 	}
+	if *outputFileMaxBytes < 0 {
+		fmt.Fprintln(stderr, "hook: --output-file-max-bytes must be non-negative")
+		return 0
+	}
 	lc, err := hook.ResolveLifecycle(*agentFlag, event)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
@@ -206,6 +212,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		stateDB:          *stateDB,
 		modes:            outputValues,
 		file:             *outputFile,
+		fileMaxBytes:     *outputFileMaxBytes,
+		fileKeep:         *outputFileKeep,
 		httpURL:          *httpURL,
 		httpBatch:        *httpBatch,
 		httpTO:           *httpTimeout,
@@ -363,6 +371,8 @@ type hookOptions struct {
 	stateDB          string
 	modes            []string
 	file             string
+	fileMaxBytes     int64
+	fileKeep         int
 	httpURL          string
 	httpBatch        int
 	httpTO           time.Duration
@@ -381,11 +391,14 @@ type hookOptions struct {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	var httpFlagsSet []string
+	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
 			if httpOnlyFlags[f.Name] {
 				httpFlagsSet = append(httpFlagsSet, f.Name)
+			}
+			if fileOnlyFlags[f.Name] {
+				fileFlagsSet = append(fileFlagsSet, f.Name)
 			}
 		})
 	}
@@ -417,7 +430,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		httpFlagsSet:  httpFlagsSet,
 		// A hook fires a fresh process per agent event; records must accumulate
 		// into the durable file, not truncate it on each invocation.
-		appendFile: true,
+		appendFile:   true,
+		fileMaxBytes: opts.fileMaxBytes,
+		fileKeep:     opts.fileKeep,
+		fileFlagsSet: fileFlagsSet,
+		rotationLog:  stderr,
 	}, stderr)
 	if err != nil {
 		return false, "", "", err
