@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -35,6 +36,7 @@ type listenServer struct {
 	args    []string
 	stderr  interface{ String() string }
 	exit    chan int
+	cancel  context.CancelFunc
 }
 
 type syncBuffer struct {
@@ -111,6 +113,47 @@ func startListenWith(t *testing.T, sock string, args []string, records string, s
 	go func() {
 		s.exit <- run(append(append([]string(nil), args...), "--stream", "--listen", sock), strings.NewReader(""), &bytes.Buffer{}, stderr)
 	}()
+	s.awaitListening()
+	return s
+}
+
+func startListenOptions(t *testing.T, opts hookOptions, l hookListener, stderr listenStderr) *listenServer {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	l.stderr = stderr
+	s := &listenServer{t: t, sock: l.path, stderr: stderr, exit: make(chan int, 1), cancel: cancel}
+	go func() {
+		s.exit <- opts.serveListen(ctx, l)
+	}()
+	s.awaitListening()
+	return s
+}
+
+func listenOptions(t *testing.T, enforce bool) hookOptions {
+	t.Helper()
+	args, records := listenArgs(t)
+	lc, err := hook.ResolveLifecycle("pi", "tool_call")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, err := parseEmit([]string{"findings"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := hookOptions{
+		event: "tool_call", lifecycle: lc, agent: "pi", sourceAgent: "pi", sel: sel, enforce: enforce,
+		ruleDirs: multiFlag{args[slices.Index(args, "--rules-dir")+1]}, noBuiltin: true,
+		stateDB: args[slices.Index(args, "--state-db")+1], engines: &hookEngineCache{},
+	}
+	if enforce {
+		opts.modes, opts.file = []string{"file"}, records
+	}
+	return opts
+}
+
+func (s *listenServer) awaitListening() {
+	t := s.t
+	t.Helper()
 	deadline := time.Now().Add(listenWait)
 	for !strings.Contains(s.stderr.String(), "hook: listening on ") {
 		select {
@@ -124,7 +167,6 @@ func startListenWith(t *testing.T, sock string, args []string, records string, s
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Cleanup(func() { s.stop() })
-	return s
 }
 
 // stop delivers SIGTERM, which the server has registered, and waits for exit.
@@ -132,7 +174,9 @@ func (s *listenServer) stop() int {
 	if s.exit == nil {
 		return 0
 	}
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	if s.cancel != nil {
+		s.cancel()
+	} else if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		s.t.Fatal(err)
 	}
 	select {
@@ -426,7 +470,7 @@ func TestHookListenBindsOwnerOnlyUnderPermissiveUmask(t *testing.T) {
 	if err := os.Chmod(filepath.Dir(sock), 0o777); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := listenHookSocket(sock)
+	ln, err := listenHookSocket(sock, hookListenProbe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,13 +524,6 @@ func TestHookListenKeepsSocketItCannotProbe(t *testing.T) {
 	}
 }
 
-func setListenDuration(t *testing.T, v *time.Duration, d time.Duration) {
-	t.Helper()
-	old := *v
-	*v = d
-	t.Cleanup(func() { *v = old })
-}
-
 func expectClosed(t *testing.T, conn net.Conn, within time.Duration) {
 	t.Helper()
 	if err := conn.SetReadDeadline(time.Now().Add(within)); err != nil {
@@ -512,7 +549,9 @@ func TestHookListenCapsConnections(t *testing.T) {
 	for {
 		conn := s.dial()
 		if _, err := conn.Write([]byte(listenAllowPayload + "\n")); err == nil {
-			_ = conn.SetReadDeadline(time.Now().Add(listenPrompt))
+			if err := conn.SetReadDeadline(time.Now().Add(listenPrompt)); err != nil {
+				t.Fatal(err)
+			}
 			if line, err := bufio.NewReader(conn).ReadString('\n'); err == nil {
 				if line != "{}\n" {
 					t.Errorf("response after a slot freed = %q", line)
@@ -529,9 +568,9 @@ func TestHookListenCapsConnections(t *testing.T) {
 }
 
 func TestHookListenClosesIdleAndStalledPeers(t *testing.T) {
-	setListenDuration(t, &hookListenIdle, 200*time.Millisecond)
-	setListenDuration(t, &hookListenFrame, 200*time.Millisecond)
-	s := startListen(t, listenSocketPath(t))
+	s := startListenOptions(t, listenOptions(t, true), hookListener{
+		path: listenSocketPath(t), idle: 200 * time.Millisecond, frame: 200 * time.Millisecond,
+	}, &syncBuffer{})
 	idle := s.dial()
 	r := bufio.NewReader(idle)
 	if got := exchange(t, idle, r, listenAllowPayload); got != "{}\n" {
@@ -578,7 +617,7 @@ func TestHookStreamStopsQueuedPayloadsAtShutdown(t *testing.T) {
 	exit := make(chan int, 1)
 	go func() {
 		defer server.Close()
-		exit <- opts.serveStream(server, server, io.Discard, &streamPeer{evaluate: &evaluate, done: done, conn: server})
+		exit <- opts.serveStream(streamIO{r: server, w: server, stderr: io.Discard, peer: &streamPeer{evaluate: &evaluate, done: done, conn: server}})
 	}()
 	go func() { _, _ = client.Write([]byte(listenDenyPayload + "\n" + listenAllowPayload + "\n")) }()
 	time.Sleep(100 * time.Millisecond)
@@ -592,7 +631,11 @@ func TestHookStreamStopsQueuedPayloadsAtShutdown(t *testing.T) {
 	case <-time.After(listenWait):
 		t.Fatal("serveStream did not stop")
 	}
-	if got, _ := io.ReadAll(client); len(got) != 0 {
+	got, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
 		t.Errorf("responses after shutdown = %q, want none", got)
 	}
 }
@@ -610,19 +653,12 @@ func (w *stallingWriter) Write(p []byte) (int, error) {
 }
 
 func TestHookListenShutdownBoundedByStalledStderr(t *testing.T) {
-	setListenDuration(t, &hookListenGrace, time.Second)
-	setListenDuration(t, &hookListenLogWait, 100*time.Millisecond)
-	args, _ := listenArgs(t)
-	monitor := []string{}
-	for a := range slices.Values(args) {
-		if a != "--enforce" {
-			monitor = append(monitor, a)
-		}
-	}
-	monitor = monitor[:len(monitor)-4]
+	const grace = time.Second
 	stderr := &stallingWriter{release: make(chan struct{})}
 	defer close(stderr.release)
-	s := startListenWith(t, listenSocketPath(t), monitor, "", stderr)
+	s := startListenOptions(t, listenOptions(t, false), hookListener{
+		path: listenSocketPath(t), grace: grace, logWait: 100 * time.Millisecond,
+	}, stderr)
 	conn := s.dial()
 	if _, err := conn.Write([]byte(listenDenyPayload + "\n")); err != nil {
 		t.Fatal(err)
@@ -632,7 +668,7 @@ func TestHookListenShutdownBoundedByStalledStderr(t *testing.T) {
 	if code := s.stop(); code != 0 {
 		t.Errorf("exit = %d, want 0", code)
 	}
-	if elapsed := time.Since(start); elapsed > hookListenGrace+listenPrompt {
-		t.Errorf("shutdown took %s with stderr stalled, want about %s", elapsed, hookListenGrace)
+	if elapsed := time.Since(start); elapsed > grace+listenPrompt {
+		t.Errorf("shutdown took %s with stderr stalled, want about %s", elapsed, grace)
 	}
 }

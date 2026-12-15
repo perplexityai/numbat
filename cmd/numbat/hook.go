@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -257,11 +258,9 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	if *listenPath != "" {
 		return opts.listen(*listenPath, stderr)
 	}
-	return opts.serveStream(stdin, stdout, stderr, nil)
+	return opts.serveStream(streamIO{r: stdin, w: stdout, stderr: stderr})
 }
 
-// streamPeer carries the limits a --listen connection applies to serveStream.
-// A zero duration leaves that deadline unset.
 type streamPeer struct {
 	evaluate *sync.Mutex
 	done     <-chan struct{}
@@ -275,6 +274,9 @@ type streamPeer struct {
 }
 
 func (p *streamPeer) stopped() bool {
+	if p == nil {
+		return false
+	}
 	select {
 	case <-p.done:
 		return true
@@ -283,99 +285,152 @@ func (p *streamPeer) stopped() bool {
 	}
 }
 
-func (p *streamPeer) readDeadline(d time.Duration) {
-	if d > 0 {
-		_ = p.conn.SetReadDeadline(time.Now().Add(d))
+func (p *streamPeer) readDeadline(d time.Duration) error {
+	if d <= 0 {
+		return nil
 	}
+	return p.conn.SetReadDeadline(time.Now().Add(d))
 }
 
-// serveStream answers each newline-terminated payload from r with exactly one
-// response line on w, in order, until r reaches EOF. It serves both stdin and
-// each --listen connection. A frame is buffered only as far as it arrives, up
-// to maxHookStdin+1 bytes. peer, when non-nil, serializes payload handling
-// under peer.evaluate, applies its idle, frame and write deadlines, and stops
-// before reading or evaluating another payload once peer.done is closed. Reads
-// and writes stay outside the evaluation lock so one slow peer cannot stall
-// another connection's I/O.
-func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, peer *streamPeer) int {
-	frames := bufio.NewReader(r)
-	var frame []byte
-	oversized := false
+func (p *streamPeer) writeDeadline() error {
+	if p == nil || p.write <= 0 {
+		return nil
+	}
+	return p.conn.SetWriteDeadline(time.Now().Add(p.write))
+}
+
+func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) {
+	if p == nil || in.oversized {
+		return 0, true
+	}
+	if p.stopped() {
+		return 0, false
+	}
+	err := p.readDeadline(p.idle)
+	if err == nil {
+		_, err = in.frames.Peek(1)
+	}
+	if err == nil {
+		err = p.readDeadline(p.frame)
+	}
+	if err == nil {
+		return 0, true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || p.stopped() {
+		return 0, false
+	}
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+type streamIO struct {
+	r        io.Reader
+	w        io.Writer
+	stderr   io.Writer
+	peer     *streamPeer
+	maxFrame int
+	retain   int
+}
+
+type streamFrames struct {
+	frames    *bufio.Reader
+	frame     []byte
+	oversized bool
+	maxFrame  int
+	retain    int
+}
+
+func (f *streamFrames) next() error {
+	f.frame = f.frame[:0]
 	for {
-		if peer != nil && !oversized {
-			if peer.stopped() {
-				return 0
-			}
-			peer.readDeadline(peer.idle)
-			if _, err := frames.Peek(1); err != nil {
-				if err == io.EOF || errors.Is(err, os.ErrDeadlineExceeded) || peer.stopped() {
-					return 0
-				}
-				fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
-				return 1
-			}
-			peer.readDeadline(peer.frame)
+		chunk, err := f.frames.ReadSlice('\n')
+		if !f.oversized {
+			f.frame = append(f.frame, chunk[:min(len(chunk), f.maxFrame+1-len(f.frame))]...)
 		}
-		frame = frame[:0]
-		var err error
-		for {
-			var chunk []byte
-			chunk, err = frames.ReadSlice('\n')
-			if !oversized {
-				frame = append(frame, chunk[:min(len(chunk), maxHookStdin+1-len(frame))]...)
-			}
-			if err != bufio.ErrBufferFull || len(frame) > maxHookStdin {
-				break
-			}
-		}
-		if err == io.EOF && len(frame) == 0 {
-			return 0
-		}
-		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
-			if peer != nil && peer.stopped() {
-				return 0
-			}
-			fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
-			return 1
-		}
-		if !oversized {
-			var response bytes.Buffer
-			code, evaluated := func() (int, bool) {
-				if peer != nil {
-					peer.evaluate.Lock()
-					defer peer.evaluate.Unlock()
-					if peer.stopped() {
-						return 0, false
-					}
-				}
-				code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-				if opts.httpClient != nil {
-					opts.httpClient.CloseIdleConnections()
-				}
-				return code, true
-			}()
-			if !evaluated {
-				return 0
-			}
-			if peer != nil && peer.write > 0 {
-				_ = peer.conn.SetWriteDeadline(time.Now().Add(peer.write))
-			}
-			if _, err := w.Write(response.Bytes()); err != nil {
-				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
-				return 1
-			}
-			if code != 0 {
-				return code
-			}
-		}
-		oversized = err == bufio.ErrBufferFull
-		if cap(frame) > hookStreamRetain {
-			frame = nil
+		if !errors.Is(err, bufio.ErrBufferFull) || len(f.frame) > f.maxFrame {
+			return err
 		}
 	}
 }
 
-// hookStreamRetain is the largest frame buffer kept between payloads.
+func (f *streamFrames) finish(err error) {
+	f.oversized = errors.Is(err, bufio.ErrBufferFull)
+	if cap(f.frame) > f.retain {
+		f.frame = nil
+	}
+}
+
+func (s streamIO) readFailure(err error, n int) (int, bool) {
+	switch {
+	case errors.Is(err, io.EOF) && n == 0:
+		return 0, false
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, bufio.ErrBufferFull):
+		return 0, true
+	case s.peer.stopped():
+		return 0, false
+	}
+	stderr := s.stderr
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+func (opts hookOptions) evaluateFrame(s streamIO, frame []byte, response *bytes.Buffer) (int, bool) {
+	if s.peer != nil {
+		s.peer.evaluate.Lock()
+		defer s.peer.evaluate.Unlock()
+		if s.peer.stopped() {
+			return 0, false
+		}
+	}
+	code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), response, s.stderr)
+	if opts.httpClient != nil {
+		opts.httpClient.CloseIdleConnections()
+	}
+	return code, true
+}
+
+func (opts hookOptions) answerFrame(s streamIO, in *streamFrames) (int, bool) {
+	if in.oversized {
+		return 0, true
+	}
+	var response bytes.Buffer
+	code, evaluated := opts.evaluateFrame(s, in.frame, &response)
+	if !evaluated {
+		return 0, false
+	}
+	err := s.peer.writeDeadline()
+	if err == nil {
+		_, err = s.w.Write(response.Bytes())
+	}
+	if err != nil {
+		stderr := s.stderr
+		fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
+		return 1, false
+	}
+	return code, code == 0
+}
+
+func (opts hookOptions) serveStream(s streamIO) int {
+	in := &streamFrames{
+		frames:   bufio.NewReader(s.r),
+		maxFrame: cmp.Or(s.maxFrame, maxHookStdin),
+		retain:   cmp.Or(s.retain, hookStreamRetain),
+	}
+	for {
+		if code, ok := s.peer.awaitFrame(in, s.stderr); !ok {
+			return code
+		}
+		err := in.next()
+		if code, ok := s.readFailure(err, len(in.frame)); !ok {
+			return code
+		}
+		if code, ok := opts.answerFrame(s, in); !ok {
+			return code
+		}
+		in.finish(err)
+	}
+}
+
 const hookStreamRetain = 64 << 10
 
 func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code int) {
@@ -581,7 +636,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	var stateErr error
 	defer func() {
 		if stateDB != nil {
-			_ = stateDB.Close()
+			err = errors.Join(err, stateDB.Close())
 		}
 	}()
 	if (opts.sel.findings || opts.enforce) && eng != nil {
