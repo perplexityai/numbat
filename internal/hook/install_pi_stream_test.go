@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -53,9 +54,6 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				source := strings.Replace(piPluginSourceWithArgs(filepath.Join(dir, cmp.Or(tt.bin, "numbat")), nil, true), "export default function (pi)", "function install(pi)", 1)
-				if tt.deadlineMS > 0 {
-					source = strings.Replace(source, "const NUMBAT_DEADLINE_MS = 9000;", fmt.Sprintf("const NUMBAT_DEADLINE_MS = %d;", tt.deadlineMS), 1)
-				}
 				path := filepath.Join(dir, "plugin.mjs")
 				if err := os.WriteFile(path, []byte(source+piStreamHarness), 0o600); err != nil {
 					t.Fatal(err)
@@ -64,7 +62,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := exec.Command(host, path, string(batches), tt.shutdown).CombinedOutput()
+				out, err := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS)).CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s harness: %v\n%s", name, err, out)
 				}
@@ -132,14 +130,16 @@ const call = (command) => {
 };
 const results = [];
 const realSetTimeout = setTimeout;
+let shutdownDeadline = 0;
 globalThis.setTimeout = (fn, ms) => realSetTimeout(() => {
   results.push("deadline");
   fn();
-}, ms);
+}, shutdownDeadline || ms);
 for (const batch of JSON.parse(process.argv[2]) ?? []) {
   for (const result of await Promise.all(batch.map(call))) results.push(result?.block === true ? "block" : "allow");
 }
 const shutdown = process.argv[3];
+shutdownDeadline = Number(process.argv[4]);
 if (shutdown === "inflight-result") {
   const inflight = call("flush");
   const child = streams["post-tool"]?.child;
