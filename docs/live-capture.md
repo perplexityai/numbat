@@ -206,9 +206,10 @@ one for `post-tool`. Each holds roughly 47 MB of resident memory with the
 built-in rules. Both `tool_call` and `tool_result` await a reply for up to 9
 seconds, though `tool_result` never blocks. On a 9-second timeout or protocol error the child is killed with
 `SIGKILL` and queued callbacks fail open with queued results dropped; on
-`session_shutdown` queued waiters are resolved and stdin is closed so in-flight
-writes finish at EOF (falling back to `SIGKILL` after 9 seconds), dropping any
-unforwarded queued results. Restart or reload Pi after upgrading the `numbat`
+`session_shutdown` queued waiters are resolved, stdin is closed so in-flight
+writes finish at EOF, and shutdown waits for the stream children to exit up to
+the 9-second `SIGKILL` fallback (killing any child still closing if the host
+exits first), dropping any unforwarded queued results. Restart or reload Pi after upgrading the `numbat`
 binary so running sessions start stream children from the new binary. Awaiting
 `tool_result` preserves result-before-next-call ordering across assistant turns
 for sequence rules, not between sibling parallel tool calls that Pi preflights

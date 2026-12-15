@@ -41,6 +41,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "session shutdown lets in-flight tool result finish", shutdown: "inflight-result", want: "allow 0", log: "start\nflushed\n"},
 		{name: "session shutdown falls back to SIGKILL when stub ignores EOF", batches: [][]string{{"hang"}}, shutdown: "pre-tool", deadlineMS: 100, want: "allow deadline SIGKILL", log: "start\n"},
 		{name: "session shutdown kills stalled stub before host exits", batches: [][]string{{"hang"}}, shutdown: "detached-hang", deadlineMS: 100, want: "allow deadline", log: "start\n"},
+		{name: "abrupt host exit kills closing stub", batches: [][]string{{"hang"}}, shutdown: "abrupt-exit", want: "allow", log: "start\n"},
 	}
 	for _, name := range []string{"node", "bun"} {
 		host, err := exec.LookPath(name)
@@ -69,7 +70,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s harness: %v\n%s", name, err, out)
 				}
-				if tt.shutdown == "detached-hang" {
+				if tt.shutdown == "detached-hang" || tt.shutdown == "abrupt-exit" {
 					pidData, err := os.ReadFile(pidPath)
 					if err != nil {
 						t.Fatalf("read stub pid: %v", err)
@@ -192,6 +193,12 @@ if (shutdown === "inflight-result") {
   const child = streams["pre-tool"]?.child;
   if (child?.pid) writeFileSync(process.argv[5], String(child.pid));
   await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+} else if (shutdown === "abrupt-exit") {
+  const child = streams["pre-tool"]?.child;
+  if (child?.pid) writeFileSync(process.argv[5], String(child.pid));
+  handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+  process.stdout.write(results.join(" "));
+  process.exit(0);
 } else if (shutdown) {
   const child = streams[shutdown]?.child;
   const exited = new Promise((resolve) => (child ? child.once("exit", (code, signal) => resolve(signal ?? String(code))).ref() : resolve("none")));
