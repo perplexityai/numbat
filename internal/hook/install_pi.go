@@ -97,9 +97,10 @@ function decide(lifecycle, payload) {
     return undefined;
   }
   return new Promise((resolve) => {
+    let s;
     try {
       const input = JSON.stringify(payload) + "\n";
-      const s = (streams[lifecycle] ??= startStream(lifecycle));
+      s = (streams[lifecycle] ??= startStream(lifecycle));
       const timer = setTimeout(() => stopStream(s), NUMBAT_DEADLINE_MS);
       s.pending.push((line) => {
         clearTimeout(timer);
@@ -112,6 +113,7 @@ function decide(lifecycle, payload) {
       });
       s.child.stdin.write(input);
     } catch (_) {
+      if (s) stopStream(s);
       resolve(undefined);
     }
   });
