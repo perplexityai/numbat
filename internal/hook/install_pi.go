@@ -65,8 +65,32 @@ function forward(lifecycle, payload) {
 function stopStream(s) {
   if (streams[s.lifecycle] !== s) return;
   delete streams[s.lifecycle];
-  s.child.kill("SIGKILL");
+  try {
+    s.child.kill("SIGKILL");
+  } catch (_) {}
   for (const reply of s.pending.splice(0)) reply(undefined);
+}
+
+function closeStream(s) {
+  if (streams[s.lifecycle] !== s) return;
+  delete streams[s.lifecycle];
+  for (const reply of s.pending.splice(0)) reply(undefined);
+  if (s.child.exitCode !== null || s.child.signalCode !== null) return;
+  const kill = setTimeout(() => {
+    try {
+      s.child.kill("SIGKILL");
+    } catch (_) {}
+  }, NUMBAT_DEADLINE_MS);
+  kill.unref?.();
+  s.child.once("exit", () => clearTimeout(kill));
+  try {
+    s.child.stdin.end();
+  } catch (_) {
+    clearTimeout(kill);
+    try {
+      s.child.kill("SIGKILL");
+    } catch (_) {}
+  }
 }
 
 function startStream(lifecycle) {
@@ -156,7 +180,7 @@ export default function (pi) {
     }));
   });
   pi.on("session_shutdown", async (event, ctx) => {
-    Object.values(streams).forEach(stopStream);
+    Object.values(streams).forEach(closeStream);
     forward("session-end", body(ctx, { reason: event.reason }));
   });
 }
