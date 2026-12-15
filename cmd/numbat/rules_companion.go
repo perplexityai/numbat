@@ -120,21 +120,12 @@ func runCompanionRuleTests(rulesDirs []string, eng *rule.Engine) (int, error) {
 func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 	var paths []string
 	for _, dir := range rulesDirs {
-		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && path != dir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
-			if d.IsDir() || !rule.IsRuleTestFile(path) {
-				return nil
-			}
-			paths = append(paths, path)
-			return nil
-		})
+		names, err := rule.RuleTestFilePathsFS(os.DirFS(dir), ".")
 		if err != nil {
-			return nil, fmt.Errorf("walk rule tests %q: %w", dir, err)
+			return nil, fmt.Errorf("find rule tests %q: %w", dir, err)
+		}
+		for _, name := range names {
+			paths = append(paths, filepath.Join(dir, filepath.FromSlash(name)))
 		}
 	}
 	sort.Strings(paths)

@@ -675,6 +675,50 @@ cases:
 			check: "rules ok: 1 compiled, 1 tests passed\n",
 		},
 		{
+			name: "nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/team/rule.yaml":       protectedRule,
+				configMapRevision + "/team/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data": configMapRevision,
+				"team":   "..data/team",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "mixed flat and nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":              protectedRule,
+				configMapRevision + "/rule_tests.yaml":        protectedTests,
+				configMapRevision + "/team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				configMapRevision + "/team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+				"team":            "..data/team",
+			},
+			list:  protectedID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "hidden directory inside a kubernetes configmap projection is ignored",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":               protectedRule,
+				configMapRevision + "/.backup/rule.yaml":       protectedRule,
+				configMapRevision + "/.backup/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":    configMapRevision,
+				"rule.yaml": "..data/rule.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
 			name: "non-rule yaml inside a hidden directory is ignored",
 			files: map[string]string{
 				"rule.yaml":                protectedRule,
@@ -748,6 +792,51 @@ cases:
 				out, errb, code := runCLI("rules", run.command, "--no-builtin-rules", "--rules-dir", dir)
 				if code != 0 || out != run.want || errb != "" {
 					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRulesDirRejectsConfigMapDataOutsideDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const rule = `
+id: local.protected_action
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{name: "relative parent target", target: filepath.Join("..", filepath.Base(outside))},
+		{name: "absolute target", target: outside},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := filepath.Dir(outside)
+			dir, err := os.MkdirTemp(parent, "rules")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			if err := os.Symlink(tc.target, filepath.Join(dir, "..data")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join("..data", "rule.yaml"), filepath.Join(dir, "rule.yaml")); err != nil {
+				t.Fatal(err)
+			}
+			for _, command := range []string{"list", "check"} {
+				out, errb, code := runCLI("rules", command, "--no-builtin-rules", "--rules-dir", dir)
+				if code == 0 || out != "" || !strings.Contains(errb, "resolves outside the rules directory") {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want ..data outside-directory error", command, code, out, errb)
 				}
 			}
 		})
