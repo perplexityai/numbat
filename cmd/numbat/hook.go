@@ -209,7 +209,13 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		return opts.respond(stdin, stdout, stderr)
 	}
 	opts.engines = &hookEngineCache{}
-	http.DefaultTransport.(*http.Transport).DisableKeepAlives = true
+	if opts.httpURL != "" {
+		transport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		opts.httpClient = &http.Client{Transport: transport.Clone()}
+	}
 	if _, err := opts.engine(); err != nil {
 		if opts.enforce {
 			fmt.Fprintln(stderr, noDecisionMessage)
@@ -232,6 +238,9 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		if !oversized {
 			var response bytes.Buffer
 			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+			if opts.httpClient != nil {
+				opts.httpClient.CloseIdleConnections()
+			}
 			if _, err := stdout.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
@@ -332,6 +341,7 @@ type hookOptions struct {
 	modes            []string
 	file             string
 	httpURL          string
+	httpClient       *http.Client
 	httpBatch        int
 	httpTO           time.Duration
 	httpAuth         string
@@ -375,6 +385,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		defaultMode:   outputModeStdout,
 		file:          outputFile,
 		httpURL:       opts.httpURL,
+		httpClient:    opts.httpClient,
 		httpBatch:     opts.httpBatch,
 		httpTimeout:   opts.httpTO,
 		httpAuth:      opts.httpAuth,
