@@ -61,7 +61,8 @@ func markShipSegmentsPassed(inputPath string, cp *shipCheckpoint, active bool) e
 		}
 	}
 	if len(passed) > maxShipDrainedFileIDs {
-		passed = passed[len(passed)-maxShipDrainedFileIDs:]
+		cp.PassedFileIDs = nil
+		return nil
 	}
 	cp.PassedFileIDs = passed
 	return nil
@@ -116,10 +117,14 @@ func isShipRecordFile(f *os.File) (bool, error) {
 }
 
 func appendShipFileID(ids []string, id string) []string {
-	if id == "" || containsShipFileID(ids, id) {
-		return append([]string(nil), ids...)
+	out := append([]string(nil), ids...)
+	if id != "" && !containsShipFileID(out, id) {
+		out = append(out, id)
 	}
-	return append(append([]string(nil), ids...), id)
+	if len(out) > maxShipDrainedFileIDs {
+		out = out[len(out)-maxShipDrainedFileIDs:]
+	}
+	return out
 }
 
 func containsShipFileID(ids []string, id string) bool {

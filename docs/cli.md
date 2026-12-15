@@ -421,7 +421,7 @@ IDs so receivers can deduplicate it.
                              rotate; Unix only)
 --output-file-keep K         rotated output files to keep when
                              --output-file-max-bytes is set; older ones are
-                             deleted (default 4)
+                             deleted (1..1024; default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -538,7 +538,7 @@ Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
 reserves only regular files with exactly 19 decimal digits after the dot.
 On Unix, append writers without rotation enabled follow the active file after
 a rename, but only writers with rotation enabled check the size limit. Set
-`--output-file-keep` high enough to cover the longest delivery outage.
+`--output-file-keep` (1..1024) high enough to cover the longest delivery outage.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.
 
@@ -681,7 +681,7 @@ below.
                              rotate; Unix only)
 --output-file-keep K         rotated output files to keep when
                              --output-file-max-bytes is set; older ones are
-                             deleted (default 4)
+                             deleted (1..1024; default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules

@@ -77,8 +77,9 @@ type sinkConfig struct {
 // Rotation flags shared by the long-running append writers.
 const (
 	outputFileMaxBytesHelp = "rotate the output file once it reaches N bytes, to <output-file>.<unix-nanoseconds> (0 never rotates)"
-	outputFileKeepHelp     = "rotated output files to keep when --output-file-max-bytes is set; older ones are deleted"
+	outputFileKeepHelp     = "rotated output files to keep when --output-file-max-bytes is set (1..1024); older ones are deleted"
 	defaultOutputFileKeep  = 4
+	maxOutputFileKeep      = maxShipDrainedFileIDs
 )
 
 // fileOnlyFlags are rejected unless the output includes file.
@@ -134,8 +135,8 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 	if cfg.fileMaxBytes < 0 {
 		return nil, fmt.Errorf("--output-file-max-bytes must be non-negative, got %d", cfg.fileMaxBytes)
 	}
-	if cfg.fileMaxBytes > 0 && cfg.fileKeep < 1 {
-		return nil, fmt.Errorf("--output-file-keep must be at least 1, got %d", cfg.fileKeep)
+	if cfg.fileMaxBytes > 0 && (cfg.fileKeep < 1 || cfg.fileKeep > maxOutputFileKeep) {
+		return nil, fmt.Errorf("--output-file-keep must be between 1 and %d, got %d", maxOutputFileKeep, cfg.fileKeep)
 	}
 	if !sel.http && cfg.httpURL != "" {
 		return nil, fmt.Errorf("--http-url is only valid when --output includes http")

@@ -122,7 +122,7 @@ direct HTTP delivery. Direct HTTP alone is not durable: it has bounded in-memory
 buffering, but no disk spool. On Unix, `numbat hook` and `numbat collect` can
 rotate the output file by size: `--output-file-max-bytes N` renames it to
 `<output-file>.<unix-nanoseconds>` once it reaches N bytes and keeps the newest
-`--output-file-keep K` (default 4) rotated files, logging each deletion to
+`--output-file-keep K` (1..1024, default 4) rotated files, logging each deletion to
 stderr. Writers sharing one file coordinate with `flock`, so several numbat
 processes may append to and rotate the same path. Without the flag (default
 0), numbat never rotates; let your log forwarder or OS retention policy manage

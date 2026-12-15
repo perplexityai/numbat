@@ -124,7 +124,8 @@ func TestOutputFileRotationFlags(t *testing.T) {
 	}{
 		"collect keep without file": {[]string{"collect", "--output-file-keep", "2"}, 2, "collect: --output-file-keep is only valid when --output includes file"},
 		"collect negative size":     {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "-1"}, 2, "collect: --output-file-max-bytes must be non-negative, got -1"},
-		"collect zero keep":         {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "10", "--output-file-keep", "0"}, 2, "collect: --output-file-keep must be at least 1, got 0"},
+		"collect zero keep":         {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "10", "--output-file-keep", "0"}, 2, "collect: --output-file-keep must be between 1 and 1024, got 0"},
+		"collect keep over limit":   {[]string{"collect", "--output", "file", "--output-file", records, "--output-file-max-bytes", "10", "--output-file-keep", "1025"}, 2, "collect: --output-file-keep must be between 1 and 1024, got 1025"},
 		"hook negative size":        {append(append([]string(nil), hookArgs...), "--output-file-max-bytes", "-1"), 0, "hook: --output-file-max-bytes must be non-negative"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -404,4 +405,108 @@ func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
 		}
 	}
 	t.Fatalf("abandoned pass never acknowledged the released batch")
+}
+
+func TestShipDrainedFileIDsCapSurvivesRestart(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "records.ndjson.ship-state")
+	var drained []string
+	for i := range maxShipDrainedFileIDs + 5 {
+		drained = appendShipFileID(drained, fmt.Sprintf("seg-%04d", i))
+	}
+	if len(drained) != maxShipDrainedFileIDs {
+		t.Fatalf("len(drained) = %d, want %d", len(drained), maxShipDrainedFileIDs)
+	}
+	if drained[0] != "seg-0005" || drained[len(drained)-1] != fmt.Sprintf("seg-%04d", maxShipDrainedFileIDs+4) {
+		t.Fatalf("drained bounds = [%q .. %q], want newest %d entries", drained[0], drained[len(drained)-1], maxShipDrainedFileIDs)
+	}
+	cp := newShipCheckpoint(testShipDestination, "active-id", 0, nil)
+	cp.DrainedFileIDs = drained
+	if err := writeShipCheckpoint(statePath, cp); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := readShipCursor(statePath, testShipDestination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.resetReason != "" {
+		t.Fatalf("reloaded checkpoint reset: %s", cursor.resetReason)
+	}
+}
+
+func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+
+	const total = maxShipDrainedFileIDs + 1
+	baseSeq := uint64(1700000000000000000)
+	baseTime := time.Now().Add(-time.Hour)
+	var lastFileID string
+	var drained []string
+	for i := range total {
+		segPath := fmt.Sprintf("%s.%019d", inputPath, baseSeq+uint64(i))
+		line := fmt.Sprintf(`{"record_type":"event","event_id":"seg-%04d"}`+"\n", i)
+		if err := os.WriteFile(segPath, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseTime.Add(time.Duration(i) * time.Millisecond)
+		if err := os.Chtimes(segPath, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		if i == total-1 {
+			f, err := openShipInput(segPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lastFileID, err = shipFileIdentity(f)
+			_ = f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			f, err := openShipInput(segPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := shipDrainedFileID(f)
+			_ = f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			drained = appendShipFileID(drained, id)
+		}
+	}
+	activeLine := `{"record_type":"event","event_id":"active-0"}`
+	if err := os.WriteFile(inputPath, []byte(activeLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := newFlakySink()
+	sink.healthy.Store(true)
+	defer sink.srv.Close()
+	factory := newSinkFactory(sink.srv.URL)
+
+	cp := newShipCheckpoint(testShipDestination, lastFileID, 0, nil)
+	cp.DrainedFileIDs = drained
+	cursor := shipCursor{checkpoint: cp}
+	for range 4 {
+		var err error
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var got []string
+	for _, line := range sink.deliveredLines() {
+		got = append(got, string(line))
+	}
+	want := []string{
+		fmt.Sprintf(`{"record_type":"event","event_id":"seg-%04d"}`, total-1),
+		activeLine,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("delivered %d records:\ngot  %v\nwant %v", len(got), got, want)
+	}
 }
