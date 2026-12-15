@@ -80,6 +80,9 @@ func reanchorShipStart(inputPath string, cursor *shipCursor) (bool, error) {
 	known := append(append([]string(nil), cp.DrainedFileIDs...), cp.PassedFileIDs...)
 	nextID, err := nextRotatedShipFileID(inputPath, known, time.Time{})
 	if err != nil {
+		if activeMatchesCheckpoint(inputPath, cp) {
+			return false, nil
+		}
 		return false, err
 	}
 	if nextID == "" || nextID == cp.FileID {
@@ -91,6 +94,20 @@ func reanchorShipStart(inputPath string, cursor *shipCursor) (bool, error) {
 	cursor.rotationEOFID = ""
 	cursor.rotationEOFOffset = 0
 	return true, markShipSegmentsPassed(inputPath, &cursor.checkpoint, false)
+}
+
+func activeMatchesCheckpoint(path string, checkpoint shipCheckpoint) bool {
+	active, err := openShipInput(path)
+	if err != nil {
+		return false
+	}
+	defer active.Close()
+	activeID, err := shipFileIdentity(active)
+	if err != nil {
+		return false
+	}
+	matches, err := shipCheckpointMatches(active, activeID, checkpoint)
+	return err == nil && matches
 }
 
 func isShipRecordFile(f *os.File) (bool, error) {

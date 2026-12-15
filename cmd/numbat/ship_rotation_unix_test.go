@@ -586,3 +586,78 @@ func TestShipOrdersNativeRotationsBySuffixAcrossBackwardClockStep(t *testing.T) 
 		})
 	}
 }
+
+func TestShipUnreadableSiblingDoesNotStallActiveFileAtOffsetZero(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores 0000 file permissions")
+	}
+	for _, tc := range []struct {
+		name        string
+		siblingName string
+	}{
+		{name: "unrelated same-prefix sibling", siblingName: "records.ndjson.unrelated"},
+		{name: "unreadable native-named sibling while active matches checkpoint", siblingName: fmt.Sprintf("records.ndjson.%019d", uint64(1700000000000000099))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			inputPath := filepath.Join(dir, "records.ndjson")
+			statePath := inputPath + ".ship-state"
+
+			segPath := fmt.Sprintf("%s.%019d", inputPath, uint64(1700000000000000000))
+			segLine := `{"record_type":"event","event_id":"rot-0"}`
+			if err := os.WriteFile(segPath, []byte(segLine+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(inputPath, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			sink := newFlakySink()
+			sink.healthy.Store(true)
+			defer sink.srv.Close()
+			factory := newSinkFactory(sink.srv.URL)
+
+			cursor := newTestShipCursor()
+			for range 4 {
+				var err error
+				cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cursor.checkpoint.Offset != 0 || cursor.checkpoint.PassedFileIDs == nil {
+				t.Fatalf("checkpoint = %+v, want active file at offset 0 with PassedFileIDs set", cursor.checkpoint)
+			}
+
+			unreadable := filepath.Join(dir, tc.siblingName)
+			if err := os.WriteFile(unreadable, []byte("not-records\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+			activeLine := `{"record_type":"event","event_id":"active-0"}`
+			if err := os.WriteFile(inputPath, []byte(activeLine+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var err error
+			cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+			if err != nil {
+				t.Fatalf("drainAvailable stalled on unreadable sibling: %v", err)
+			}
+
+			var got []string
+			for _, line := range sink.deliveredLines() {
+				got = append(got, string(line))
+			}
+			want := []string{segLine, activeLine}
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+			}
+		})
+	}
+}

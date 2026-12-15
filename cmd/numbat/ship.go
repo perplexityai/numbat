@@ -767,36 +767,44 @@ func retainedShipSegments(activePath string) ([]rotatedShipCandidate, error) {
 			continue
 		}
 		candidatePath := filepath.Join(dir, entry.Name())
+		nativeSeq, hasNative := parseNativeRotatedSeq(base, entry.Name())
 		candidate, err := openShipInput(candidatePath)
 		if errors.Is(err, os.ErrNotExist) {
 			// Pruned since the directory was read.
 			continue
 		}
 		if err != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateID, err := shipFileIdentity(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateDrainedID, err := shipDrainedFileID(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		valid, err := isShipRecordFile(candidate)
 		info, statErr := candidate.Stat()
 		_ = candidate.Close()
 		if err != nil || statErr != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, errors.Join(err, statErr)))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, errors.Join(err, statErr)))
+			}
 			continue
 		}
 		if valid {
-			nativeSeq, hasNative := parseNativeRotatedSeq(base, entry.Name())
 			candidates = append(candidates, rotatedShipCandidate{
 				name:      entry.Name(),
 				fileID:    candidateID,
