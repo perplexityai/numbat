@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -613,7 +614,7 @@ func TestHookListenShutdownBoundedByStalledStderr(t *testing.T) {
 	setListenDuration(t, &hookListenLogWait, 100*time.Millisecond)
 	args, _ := listenArgs(t)
 	monitor := []string{}
-	for _, a := range args {
+	for a := range slices.Values(args) {
 		if a != "--enforce" {
 			monitor = append(monitor, a)
 		}

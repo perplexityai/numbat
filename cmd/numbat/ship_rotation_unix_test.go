@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -579,7 +580,7 @@ func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
 	}
 
 	var got []string
-	for _, line := range sink.deliveredLines() {
+	for line := range slices.Values(sink.deliveredLines()) {
 		got = append(got, string(line))
 	}
 	want := []string{
@@ -592,13 +593,13 @@ func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
 }
 
 func TestShipOrdersNativeRotationsBySuffixAcrossBackwardClockStep(t *testing.T) {
-	for _, tc := range []struct {
+	for tc := range slices.Values([]struct {
 		name     string
 		startOnA bool
 	}{
 		{name: "from fresh state", startOnA: false},
 		{name: "from earlier segment", startOnA: true},
-	} {
+	}) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
@@ -656,7 +657,7 @@ func TestShipOrdersNativeRotationsBySuffixAcrossBackwardClockStep(t *testing.T) 
 			}
 
 			var got []string
-			for _, line := range sink.deliveredLines() {
+			for line := range slices.Values(sink.deliveredLines()) {
 				got = append(got, string(line))
 			}
 			want := []string{lineA, lineB, lineActive}
@@ -671,13 +672,13 @@ func TestShipUnreadableSiblingDoesNotStallActiveFileAtOffsetZero(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores 0000 file permissions")
 	}
-	for _, tc := range []struct {
+	for tc := range slices.Values([]struct {
 		name        string
 		siblingName string
 	}{
 		{name: "unrelated same-prefix sibling", siblingName: "records.ndjson.unrelated"},
 		{name: "unreadable native-named sibling while active matches checkpoint", siblingName: fmt.Sprintf("records.ndjson.%019d", uint64(1700000000000000099))},
-	} {
+	}) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
@@ -731,7 +732,7 @@ func TestShipUnreadableSiblingDoesNotStallActiveFileAtOffsetZero(t *testing.T) {
 			}
 
 			var got []string
-			for _, line := range sink.deliveredLines() {
+			for line := range slices.Values(sink.deliveredLines()) {
 				got = append(got, string(line))
 			}
 			want := []string{segLine, activeLine}
