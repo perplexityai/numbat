@@ -247,6 +247,56 @@ func TestAppendFollowsPrunedRotation(t *testing.T) {
 	}
 }
 
+func TestMixedAppendBurst(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	const writers = 100
+	sinks := make([]Sink, writers)
+	for i := range sinks {
+		var err error
+		if i%2 == 0 {
+			sinks[i], err = NewFileSinkAppendRotating(path, FileRotation{MaxBytes: 1, Keep: 1024})
+		} else {
+			sinks[i], err = NewFileSinkAppend(path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sinks[i].Close()
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, sink := range sinks {
+		wg.Go(func() {
+			<-start
+			if _, err := sink.Write(rotateRecord("hook", i)); err != nil {
+				t.Errorf("writer %d: %v", i, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	_, all := rotationContents(t, path)
+	for i := range writers {
+		if n := bytes.Count(all, rotateRecord("hook", i)); n != 1 {
+			t.Errorf("writer %d: got %d records, want one", i, n)
+		}
+	}
+}
+
+func TestAppendWriteAfterClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	sink, err := NewFileSinkAppend(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sink.Write(rotateRecord("hook", 0)); n != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("write after close = %d, %v; want 0, closed", n, err)
+	}
+}
+
 func TestRotationClosesSegmentBeforeIdle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.ndjson")
 	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: 1, Keep: 1})
