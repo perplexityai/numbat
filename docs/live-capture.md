@@ -206,10 +206,10 @@ reported paths before CEL evaluation. Installed string commands use encoded
 PowerShell so paths and output arguments are not reinterpreted by a shell.
 
 In `--enforce` mode, the generated Pi extension keeps up to two persistent
-`numbat hook --stream` child processes alive per session—one for `pre-tool` and
-one for `post-tool` (roughly 47 MB of resident memory each with the built-in rules). Both `tool_call`
-and `tool_result` await a reply for up to 9 seconds, though `tool_result` never
-blocks. On a 9-second timeout or protocol error the child is killed with
+`numbat hook --stream` child processes alive per session, one for `pre-tool` and
+one for `post-tool`. Each holds roughly 47 MB of resident memory with the
+built-in rules. Both `tool_call` and `tool_result` await a reply for up to 9
+seconds, though `tool_result` never blocks. On a 9-second timeout or protocol error the child is killed with
 `SIGKILL` and queued callbacks fail open with queued results dropped; on
 `session_shutdown` queued waiters are resolved and stdin is closed so in-flight
 writes finish at EOF (falling back to `SIGKILL` after 9 seconds), dropping any
