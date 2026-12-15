@@ -3,6 +3,7 @@ package rule
 import (
 	"io/fs"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -318,7 +319,7 @@ func TestRuleFilePathsFSRejectsInvalidConfigMapData(t *testing.T) {
 			errSub: "file does not exist",
 		},
 	}
-	for _, tc := range cases {
+	for tc := range slices.Values(cases) {
 		t.Run(tc.name, func(t *testing.T) {
 			paths, err := RuleFilePathsFS(tc.fsys, "rules")
 			if err == nil || !strings.Contains(err.Error(), tc.errSub) {

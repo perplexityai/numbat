@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -124,7 +125,7 @@ func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("find rule tests %q: %w", dir, err)
 		}
-		for _, name := range names {
+		for name := range slices.Values(names) {
 			paths = append(paths, filepath.Join(dir, filepath.FromSlash(name)))
 		}
 	}
