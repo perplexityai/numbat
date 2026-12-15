@@ -803,40 +803,80 @@ func TestRulesDirRejectsConfigMapDataOutsideDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation is restricted on windows")
 	}
-	const rule = `
+	const (
+		rule = `
 id: local.protected_action
 version: "1.0"
 title: Protected action
 severity: high
 expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
 `
-	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
-		t.Fatal(err)
-	}
+		configMapRevision = "..2026_01_01"
+	)
+	type link struct{ name, target string }
 	for tc := range slices.Values([]struct {
-		name   string
-		target string
+		name  string
+		dirs  []string
+		links func(outside string) []link
 	}{
-		{name: "relative parent target", target: filepath.Join("..", filepath.Base(outside))},
-		{name: "absolute target", target: outside},
+		{
+			name: "relative parent target",
+			links: func(string) []link {
+				return []link{{"..data", filepath.Join("..", "outside")}}
+			},
+		},
+		{
+			name: "absolute target",
+			links: func(outside string) []link {
+				return []link{{"..data", outside}}
+			},
+		},
+		{
+			name: "target through a symlinked parent directory",
+			links: func(string) []link {
+				return []link{{"intermediate", ".."}, {"..data", filepath.Join("intermediate", "outside")}}
+			},
+		},
+		{
+			name: "revision directory is a symlink",
+			links: func(string) []link {
+				return []link{{configMapRevision, filepath.Join("..", "outside")}, {"..data", configMapRevision}}
+			},
+		},
+		{
+			name: "file symlink inside the revision directory",
+			dirs: []string{configMapRevision},
+			links: func(string) []link {
+				return []link{
+					{filepath.Join(configMapRevision, "rule.yaml"), filepath.Join("..", "..", "outside", "rule.yaml")},
+					{"..data", configMapRevision},
+				}
+			},
+		},
 	}) {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := filepath.Dir(outside)
-			dir, err := os.MkdirTemp(parent, "rules")
-			if err != nil {
+			parent := t.TempDir()
+			outside := filepath.Join(parent, "outside")
+			dir := filepath.Join(parent, "rules")
+			for d := range slices.Values(append([]string{outside, dir}, tc.dirs...)) {
+				if !filepath.IsAbs(d) {
+					d = filepath.Join(dir, d)
+				}
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = os.RemoveAll(dir) })
-			if err := os.Symlink(tc.target, filepath.Join(dir, "..data")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(filepath.Join("..data", "rule.yaml"), filepath.Join(dir, "rule.yaml")); err != nil {
-				t.Fatal(err)
+			for l := range slices.Values(append(tc.links(outside), link{"rule.yaml", filepath.Join("..data", "rule.yaml")})) {
+				if err := os.Symlink(l.target, filepath.Join(dir, l.name)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for command := range slices.Values([]string{"list", "check"}) {
 				out, errb, code := runCLI("rules", command, "--no-builtin-rules", "--rules-dir", dir)
-				if code == 0 || out != "" || !strings.Contains(errb, "resolves outside the rules directory") {
+				if code == 0 || out != "" || !strings.Contains(errb, "outside the rules directory") {
 					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want ..data outside-directory error", command, code, out, errb)
 				}
 			}
