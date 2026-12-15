@@ -200,9 +200,11 @@ Pi enforcement runs up to two persistent `numbat hook --stream` child processes
 per session (`pre-tool` and `post-tool`, roughly 47 MB of resident memory each
 with the built-in rules) and awaits both `tool_call` and `tool_result` replies for up to 9 seconds while
 failing open (`tool_result` never blocks). A timeout or protocol error sends
-`SIGKILL` and drops queued results; `session_shutdown` resolves queued waiters
-and closes stdin so in-flight writes finish at EOF before a 9-second `SIGKILL`
-fallback, dropping queued results that are no longer awaited. Restart or reload
+`SIGKILL` and drops queued results; `session_shutdown` resolves queued waiters,
+closes stdin so in-flight writes finish at EOF, and waits for the stream
+children to exit up to the 9-second `SIGKILL` fallback (killing any child still
+closing if the host exits first), dropping queued results that are no longer
+awaited. Restart or reload
 Pi to pick up a new `numbat` binary. Result-before-next-call ordering for
 sequence rules holds across assistant turns, not between sibling parallel tool
 calls preflighted together by Pi.

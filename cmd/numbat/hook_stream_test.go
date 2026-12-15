@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +14,11 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/perplexityai/numbat/internal/hook"
@@ -321,12 +324,69 @@ func TestHookStreamUnreadableRule(t *testing.T) {
 		f.Close()
 		t.Skip("process can read a mode 000 file")
 	}
-	if _, err := hookRulesStamp(opts.ruleDirs); err == nil {
+	if _, err := hookRulesStamp(opts.ruleDirs, os.DirFS, nil); err == nil {
 		t.Error("stamp succeeded for an unreadable rule")
 	}
 	for range 2 {
 		if _, err := opts.engine(); err == nil || opts.engines.eng != nil {
 			t.Fatal("expected an uncached rule load failure")
+		}
+	}
+}
+
+type streamRevisionFS struct {
+	fstest.MapFS
+	revisions []string
+}
+
+func (files *streamRevisionFS) Open(name string) (fs.File, error) {
+	if name == streamRuleFile && len(files.revisions) > 0 {
+		body := files.revisions[0]
+		files.revisions = files.revisions[1:]
+		return fstest.MapFS{name: {Data: []byte(body)}}.Open(name)
+	}
+	return files.MapFS.Open(name)
+}
+
+func TestHookStreamStampMatchesCompiledRevision(t *testing.T) {
+	const first = "id: local.first\nversion: \"1.0\"\ntitle: First\nseverity: low\nexpr: \"false\"\n"
+	second := strings.Replace(first, "local.first", "local.other", 1)
+	files := &streamRevisionFS{MapFS: fstest.MapFS{streamRuleFile: {Data: []byte(first)}}}
+	dirFS := func(string) fs.FS { return files }
+	var cache hookEngineCache
+	load := func() *rule.Engine {
+		t.Helper()
+		eng, err := cache.load([]string{"rules"}, true, dirFS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+	if ids := load().RuleIDs(); !reflect.DeepEqual(ids, []string{"local.first"}) {
+		t.Fatalf("initial rules = %v", ids)
+	}
+	files.MapFS[streamRuleFile].Data = []byte(second)
+	files.revisions = []string{second, first}
+	load()
+	restored := load()
+	if ids := restored.RuleIDs(); !reflect.DeepEqual(ids, []string{"local.other"}) {
+		t.Fatalf("rules after restoration = %v, want local.other", ids)
+	}
+	if load() != restored {
+		t.Fatal("stable revision did not reuse its engine")
+	}
+}
+
+func TestHookStreamStampRejectsChangedSize(t *testing.T) {
+	files := &streamRevisionFS{
+		MapFS:     fstest.MapFS{streamRuleFile: {Data: []byte(streamQuietRule + "\n")}},
+		revisions: []string{streamQuietRule, streamQuietRule},
+	}
+	var operators []rule.Source
+	for sources := range slices.Values([]*[]rule.Source{nil, &operators}) {
+		_, err := hookRulesStamp([]string{"rules"}, func(string) fs.FS { return files }, sources)
+		if err == nil || !strings.Contains(err.Error(), "unexpected size") {
+			t.Fatalf("changed size: got %v, want unexpected size", err)
 		}
 	}
 }
