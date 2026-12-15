@@ -141,7 +141,7 @@ func TestOutputFileRotationFlags(t *testing.T) {
 
 func TestHookOutputFileRotates(t *testing.T) {
 	args, records := listenArgs(t)
-	args = append(args, "--output-file-max-bytes", "1", "--output-file-keep", "2")
+	args = append(args, "--enforce=false", "--output-file-max-bytes", "1", "--output-file-keep", "2")
 	var errb bytes.Buffer
 	for range 4 {
 		if code := run(args, strings.NewReader(listenDenyPayload), io.Discard, &errb); code != 0 {

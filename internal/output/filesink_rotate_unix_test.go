@@ -5,11 +5,13 @@ package output
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -110,13 +112,18 @@ func TestFileSinkRotatesOversizedExistingFileFirst(t *testing.T) {
 func TestFileSinkPrunesOldestRotations(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "records.ndjson")
-	unrelated := []string{path + ".ship-state", path + ".bak", path + ".12a"}
+	unrelated := []string{path + ".ship-state", path + ".bak", path + ".12a", path + ".1", path + ".00000000000000000001"}
+	link := path + ".0000000000000000001"
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range unrelated {
 		if err := os.WriteFile(name, []byte("x"), fileSinkPerm); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var log strings.Builder
+	unrelated = append(unrelated, link)
 	record := rotateRecord("a", 0)
 	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: int64(len(record)), Keep: 2, Log: &log})
 	if err != nil {
@@ -211,6 +218,67 @@ func TestFileSinkRotationTwoWriters(t *testing.T) {
 		if info.Size() < rot.MaxBytes {
 			t.Errorf("segment %s rotated early at %d bytes", segment, info.Size())
 		}
+	}
+}
+
+func TestAppendFollowsPrunedRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	plain, err := NewFileSinkAppend(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	rotating, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: 1, Keep: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rotating.Close()
+	for i := range 2 {
+		if _, err := rotating.Write(rotateRecord("collect", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := rotateRecord("hook", 0)
+	if _, err := plain.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, record) {
+		t.Fatalf("active file = %q, %v; want %q", data, err, record)
+	}
+}
+
+func TestRotationClosesSegmentBeforeIdle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: 1, Keep: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	file := sink.(*rotatingFileSink).file
+	if _, err := sink.Write(rotateRecord("collect", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("rotated descriptor Stat = %v, want closed", err)
+	}
+}
+
+func TestRotatedNameErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := rotatedName(filepath.Join(dir, strings.Repeat("a", 240)), 0, nil); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("long basename: %v", err)
+	}
+	path := filepath.Join(dir, "records.ndjson")
+	for i := range 64 {
+		if err := os.Mkdir(fmt.Sprintf("%s.%019d", path, i), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rotatedName(path, 0, nil); err == nil {
+		t.Fatal("unbounded collision search")
+	}
+	if _, err := rotatedName(path, 0, []rotatedFile{{seq: 9_999_999_999_999_999_999}}); err == nil {
+		t.Fatal("accepted a 20-digit name")
 	}
 }
 
