@@ -470,7 +470,7 @@ func TestHookListenBindsOwnerOnlyUnderPermissiveUmask(t *testing.T) {
 	if err := os.Chmod(filepath.Dir(sock), 0o777); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := listenHookSocket(sock, hookListenProbe)
+	ln, _, err := listenHookSocket(sock, hookListenProbe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,6 +590,27 @@ func TestListenConnsRefusesWhenEveryPeerIsMidFrame(t *testing.T) {
 	}
 	if active.waiting(busy[1], false) {
 		t.Error("evicted connection kept its slot")
+	}
+}
+
+func TestHookListenShutdownLeavesReplacedSocket(t *testing.T) {
+	s := startListen(t, listenSocketPath(t))
+	if err := os.Rename(s.sock, s.sock+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", s.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if code := s.stop(); code != 0 {
+		t.Errorf("exit = %d, want 0; stderr=%q", code, s.stderr.String())
+	}
+	if _, err := os.Lstat(s.sock); err != nil {
+		t.Errorf("shutdown removed a socket it did not bind: %v", err)
+	}
+	if want := "is no longer this listener's socket; leaving it"; !strings.Contains(s.stderr.String(), want) {
+		t.Errorf("stderr = %q, want %q", s.stderr.String(), want)
 	}
 }
 

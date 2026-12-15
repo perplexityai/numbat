@@ -691,7 +691,8 @@ below.
                              does not arrive within 10 seconds, or when its
                              response is not read within 10 seconds.
                              SIGINT or SIGTERM stops accepting, removes the
-                             socket, lets an exchange already being
+                             socket unless PATH no longer names the socket
+                             it bound, lets an exchange already being
                              evaluated write its response, evaluates no
                              further payloads (their callers see the
                              connection close without a response), and exits

@@ -97,7 +97,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 		fmt.Fprintf(stderr, "hook: --listen: %v\n", err)
 		return 1
 	}
-	ln, err := listenHookSocket(path, l.probe)
+	ln, bound, err := listenHookSocket(path, l.probe)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: --listen: %v\n", err)
 		return 1
@@ -144,7 +144,8 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 			}})
 		}()
 	}
-	if err := active.drain(l.grace, l.logWait); err != nil {
+	removeErr := removeOwnSocket(path, bound)
+	if err := errors.Join(removeErr, active.drain(l.grace, l.logWait)); err != nil {
 		l.logBounded(fmt.Sprintf("hook: %v\n", err))
 	}
 	return 0
@@ -264,17 +265,39 @@ func (l hookListener) logBounded(msg string) {
 	}
 }
 
-func listenHookSocket(path string, probe time.Duration) (*net.UnixListener, error) {
+func listenHookSocket(path string, probe time.Duration) (*net.UnixListener, fs.FileInfo, error) {
 	if err := removeHookSocket(path, probe); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	old := syscall.Umask(0o777 &^ hookSocketPerm)
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	syscall.Umask(old)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ln, nil
+	ln.SetUnlinkOnClose(false)
+	bound, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, errors.Join(err, ln.Close())
+	}
+	return ln, bound, nil
+}
+
+func removeOwnSocket(path string, bound fs.FileInfo) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(bound, info) {
+		return fmt.Errorf("%s is no longer this listener's socket; leaving it", path)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func removeHookSocket(path string, probe time.Duration) error {
