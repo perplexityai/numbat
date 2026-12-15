@@ -138,51 +138,57 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 0
 	}
+	invalid := func() int {
+		if *streamFlag {
+			return 1
+		}
+		return 0
+	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(stderr, "hook: unexpected argument %q\n", fs.Arg(0))
-		return 0
+		return invalid()
 	}
 	if *agentFlag == "" {
 		fmt.Fprintln(stderr, "hook: --agent is required ("+hook.AgentUsage()+")")
-		return 0
+		return invalid()
 	}
 	sourceAgent, err := hook.ParseAgent(*agentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	sel, err := parseEmit(emitValues)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	content, err := parseContentMode(*contentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	scope, err := parseContentScope(*contentScopeFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	if *maxRecordBytes < 0 {
 		fmt.Fprintln(stderr, "hook: --max-record-bytes must be non-negative")
-		return 0
+		return invalid()
 	}
 	if err := validateContentSelection(content, sel); err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	if *outputFileMaxBytes < 0 {
 		fmt.Fprintln(stderr, "hook: --output-file-max-bytes must be non-negative")
-		return 0
+		return invalid()
 	}
 	lc, err := hook.ResolveLifecycle(*agentFlag, event)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		fs.Usage()
-		return 0
+		return invalid()
 	}
 	listenSet := false
 	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })

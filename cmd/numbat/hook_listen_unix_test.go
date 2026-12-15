@@ -329,3 +329,25 @@ func TestHookListenSignalRemovesSocket(t *testing.T) {
 		t.Error("connection still open after shutdown")
 	}
 }
+
+func TestHookStreamRejectsInvalidFlagsWithExitOne(t *testing.T) {
+	args, _ := listenArgs(t)
+	for name, extra := range map[string][]string{
+		"negative rotation size with listen": {"--output-file-max-bytes", "-1", "--stream", "--listen", listenSocketPath(t)},
+		"negative rotation size":             {"--output-file-max-bytes", "-1", "--stream"},
+		"negative record size with listen":   {"--max-record-bytes", "-1", "--stream", "--listen", listenSocketPath(t)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errb bytes.Buffer
+			if code := run(append(append([]string(nil), args...), extra...), strings.NewReader(listenDenyPayload), &out, &errb); code != 1 {
+				t.Errorf("exit = %d, want 1; stderr=%q", code, errb.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("stdout = %q, want no response", out.String())
+			}
+			if !strings.Contains(errb.String(), "must be non-negative") {
+				t.Errorf("stderr = %q", errb.String())
+			}
+		})
+	}
+}

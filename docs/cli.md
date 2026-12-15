@@ -995,9 +995,10 @@ above document additional scan and timeline conditions.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's
   deny contract uses exit code 2.
-  With `--stream` it returns `1` for rules that fail to load or compile at
-  startup, a failed payload read or response write, an agent with exit-code
-  denials, and, after answering, a payload whose handling panicked.
+  With `--stream` it returns `1` for an invalid flag value, rules that fail to
+  load or compile at startup, a failed payload read or response write, an agent
+  with exit-code denials, and, after answering, a payload whose handling
+  panicked.
   With `--listen`, a read, write, or panic ends only that connection; the
   server returns `1` for `--listen` without `--stream`, startup rule failures,
   or a socket it cannot bind, and `0` after a signal-driven shutdown.
