@@ -534,36 +534,62 @@ func expectClosed(t *testing.T, conn net.Conn, within time.Duration) {
 	}
 }
 
-func TestHookListenCapsConnections(t *testing.T) {
+func TestHookListenEvictsLongestIdlePeerAtCapacity(t *testing.T) {
 	s := startListen(t, listenSocketPath(t))
-	held := make([]net.Conn, hookListenMaxConns)
+	held := make([]net.Conn, 16)
+	readers := make([]*bufio.Reader, len(held))
 	for i := range held {
 		held[i] = s.dial()
-		if got := exchange(t, held[i], bufio.NewReader(held[i]), listenAllowPayload); got != "{}\n" {
+		readers[i] = bufio.NewReader(held[i])
+		if got := exchange(t, held[i], readers[i], listenAllowPayload); got != "{}\n" {
 			t.Fatalf("response %d = %q", i, got)
 		}
 	}
-	expectClosed(t, s.dial(), listenPrompt)
-	_ = held[0].Close()
-	deadline := time.Now().Add(listenWait)
-	for {
-		conn := s.dial()
-		if _, err := conn.Write([]byte(listenAllowPayload + "\n")); err == nil {
-			if err := conn.SetReadDeadline(time.Now().Add(listenPrompt)); err != nil {
-				t.Fatal(err)
-			}
-			if line, err := bufio.NewReader(conn).ReadString('\n'); err == nil {
-				if line != "{}\n" {
-					t.Errorf("response after a slot freed = %q", line)
-				}
-				break
-			}
+	conn := s.dial()
+	if got := exchange(t, conn, bufio.NewReader(conn), listenDenyPayload); !strings.HasPrefix(got, `{"block":true,`) {
+		t.Fatalf("response with every slot idle = %q", got)
+	}
+	expectClosed(t, held[0], listenPrompt)
+	for i := 1; i < len(held); i++ {
+		if got := exchange(t, held[i], readers[i], listenAllowPayload); got != "{}\n" {
+			t.Fatalf("held connection %d after eviction = %q", i, got)
 		}
-		_ = conn.Close()
-		if time.Now().After(deadline) {
-			t.Fatal("no connection served after a slot freed")
+	}
+}
+
+func TestListenConnsRefusesWhenEveryPeerIsMidFrame(t *testing.T) {
+	active := &listenConns{conns: map[net.Conn]time.Time{}}
+	pipe := func() net.Conn {
+		server, client := net.Pipe()
+		t.Cleanup(func() {
+			if err := errors.Join(server.Close(), client.Close()); err != nil {
+				t.Error(err)
+			}
+		})
+		return server
+	}
+	busy := make([]net.Conn, 2)
+	for i := range busy {
+		busy[i] = pipe()
+		if evicted, ok := active.admit(busy[i], len(busy)); !ok || evicted != nil {
+			t.Fatalf("admit %d = %v, %v", i, evicted, ok)
 		}
-		time.Sleep(20 * time.Millisecond)
+		if !active.waiting(busy[i], false) {
+			t.Fatalf("connection %d lost its slot", i)
+		}
+	}
+	if evicted, ok := active.admit(pipe(), len(busy)); ok || evicted != nil {
+		t.Fatalf("admit with every peer mid-frame = %v, %v; want refused", evicted, ok)
+	}
+	if !active.waiting(busy[1], true) {
+		t.Fatal("idle connection lost its slot")
+	}
+	evicted, ok := active.admit(pipe(), len(busy))
+	if !ok || evicted != busy[1] {
+		t.Fatalf("admit with one idle peer evicted %v, ok=%v; want the idle peer", evicted, ok)
+	}
+	if active.waiting(busy[1], false) {
+		t.Error("evicted connection kept its slot")
 	}
 }
 

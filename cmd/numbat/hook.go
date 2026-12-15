@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -268,9 +269,10 @@ type streamPeer struct {
 		SetReadDeadline(time.Time) error
 		SetWriteDeadline(time.Time) error
 	}
-	idle  time.Duration
-	frame time.Duration
-	write time.Duration
+	idle    time.Duration
+	frame   time.Duration
+	write   time.Duration
+	waiting func(idle bool) bool
 }
 
 func (p *streamPeer) stopped() bool {
@@ -308,7 +310,7 @@ func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) 
 	}
 	err := p.readDeadline(p.idle)
 	if err == nil {
-		_, err = in.frames.Peek(1)
+		err = p.peek(in.frames)
 	}
 	if err == nil {
 		err = p.readDeadline(p.frame)
@@ -316,11 +318,22 @@ func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) 
 	if err == nil {
 		return 0, true
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || p.stopped() {
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) || p.stopped() {
 		return 0, false
 	}
 	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
 	return 1, false
+}
+
+func (p *streamPeer) peek(frames *bufio.Reader) error {
+	if p.waiting != nil && !p.waiting(true) {
+		return net.ErrClosed
+	}
+	_, err := frames.Peek(1)
+	if p.waiting != nil && !p.waiting(false) {
+		return net.ErrClosed
+	}
+	return err
 }
 
 type streamIO struct {

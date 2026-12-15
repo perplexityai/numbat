@@ -41,14 +41,15 @@ const (
 )
 
 type hookListener struct {
-	path    string
-	stderr  io.Writer
-	grace   time.Duration
-	logWait time.Duration
-	probe   time.Duration
-	idle    time.Duration
-	frame   time.Duration
-	write   time.Duration
+	path     string
+	stderr   io.Writer
+	grace    time.Duration
+	logWait  time.Duration
+	probe    time.Duration
+	idle     time.Duration
+	frame    time.Duration
+	write    time.Duration
+	maxConns int
 }
 
 func (l hookListener) withFallbacks() hookListener {
@@ -69,6 +70,9 @@ func (l hookListener) withFallbacks() hookListener {
 	}
 	if l.write == 0 {
 		l.write = hookListenWrite
+	}
+	if l.maxConns == 0 {
+		l.maxConns = hookListenMaxConns
 	}
 	return l
 }
@@ -102,8 +106,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 
 	var (
 		evaluate sync.Mutex
-		active   = &listenConns{conns: map[net.Conn]struct{}{}}
-		slots    = make(chan struct{}, hookListenMaxConns)
+		active   = &listenConns{conns: map[net.Conn]time.Time{}}
 	)
 	go func() {
 		<-ctx.Done()
@@ -121,16 +124,14 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 			}
 			break
 		}
-		if !l.admit(conn, slots) {
+		if !l.admit(conn, active) {
 			continue
 		}
-		active.add(conn)
 		go func() {
 			defer active.wg.Done()
 			defer func() {
 				active.remove(conn)
 				_ = conn.Close()
-				<-slots
 			}()
 			_ = opts.serveStream(streamIO{r: conn, w: conn, stderr: stderr, peer: &streamPeer{
 				evaluate: &evaluate,
@@ -139,6 +140,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 				idle:     l.idle,
 				frame:    l.frame,
 				write:    l.write,
+				waiting:  func(idle bool) bool { return active.waiting(conn, idle) },
 			}})
 		}()
 	}
@@ -150,15 +152,52 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 
 type listenConns struct {
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]time.Time
 	wg    sync.WaitGroup
 }
 
-func (c *listenConns) add(conn net.Conn) {
+func (c *listenConns) admit(conn net.Conn, limit int) (net.Conn, bool) {
 	c.mu.Lock()
-	c.conns[conn] = struct{}{}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	var evicted net.Conn
+	if len(c.conns) >= limit {
+		evicted = c.idlest()
+		if evicted == nil {
+			return nil, false
+		}
+		delete(c.conns, evicted)
+	}
+	c.conns[conn] = time.Now()
 	c.wg.Add(1)
+	return evicted, true
+}
+
+func (c *listenConns) idlest() net.Conn {
+	var (
+		oldest net.Conn
+		since  time.Time
+	)
+	for conn, idle := range c.conns {
+		if !idle.IsZero() && (oldest == nil || idle.Before(since)) {
+			oldest, since = conn, idle
+		}
+	}
+	return oldest
+}
+
+func (c *listenConns) waiting(conn net.Conn, idle bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	since, ok := c.conns[conn]
+	switch {
+	case !ok:
+		return false
+	case !idle:
+		c.conns[conn] = time.Time{}
+	case since.IsZero():
+		c.conns[conn] = time.Now()
+	}
+	return true
 }
 
 func (c *listenConns) remove(conn net.Conn) {
@@ -197,17 +236,19 @@ func (c *listenConns) drain(grace, logWait time.Duration) error {
 	return errors.Join(err, fmt.Errorf("closed connections still busy after %s", grace))
 }
 
-func (l hookListener) admit(conn net.Conn, slots chan struct{}) bool {
+func (l hookListener) admit(conn net.Conn, active *listenConns) bool {
 	stderr := l.stderr
-	select {
-	case slots <- struct{}{}:
-		return true
-	default:
+	evicted, ok := active.admit(conn, l.maxConns)
+	if !ok {
+		evicted = conn
 	}
-	if err := conn.Close(); err != nil {
+	if evicted == nil {
+		return true
+	}
+	if err := evicted.Close(); err != nil {
 		fmt.Fprintf(stderr, "hook: close connection over the limit: %v\n", err)
 	}
-	return false
+	return ok
 }
 
 func (l hookListener) logBounded(msg string) {

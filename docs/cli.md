@@ -681,7 +681,11 @@ below.
                              only when connecting to it is refused; a live,
                              busy, or unreachable socket and any other file
                              are refused. At most 16 connections are
-                             served at once; another is closed on accept. A
+                             served at once; when all are open, a new one
+                             replaces the connection idle longest between
+                             payloads, and is closed on accept only when
+                             every connection is sending a payload or
+                             awaiting its response. A
                              connection is closed after 10 minutes idle
                              between payloads, when a started payload line
                              does not arrive within 10 seconds, or when its
