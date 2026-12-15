@@ -31,6 +31,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "closed stdin allows", skip: "bun", batches: [][]string{{"close"}, {"allow"}}, want: "allow allow", log: "start\n"},
 		{name: "oversized reply line allows", batches: [][]string{{"huge"}}, want: "allow", log: "start\n"},
 		{name: "oversized partial reply restarts", batches: [][]string{{"flood"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
+		{name: "sync stdin write throw stops stream and restarts", batches: [][]string{{"allow"}, {"throw"}, {"deny"}}, want: "allow allow block", log: "start\nstart\n"},
 		{name: "missing binary allows", bin: "missing", batches: [][]string{{"deny"}}, want: "allow"},
 		{name: "tool result uses its own stream and never blocks", batches: [][]string{{"result"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
 		{name: "session shutdown kills stub", batches: [][]string{{"allow"}}, shutdown: true, want: "allow SIGKILL", log: "start\n"},
@@ -99,7 +100,17 @@ forward = () => {};
 const handlers = new Map();
 install({ on(name, handler) { handlers.set(name, handler); } });
 const ctx = { cwd: "/w", sessionManager: { getSessionId() { return "s1"; } } };
-const call = (command) => handlers.get(command === "result" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+const call = (command) => {
+  if (command === "throw") {
+    const stdin = streams["pre-tool"].child.stdin;
+    const orig = stdin.write.bind(stdin);
+    stdin.write = (...args) => {
+      stdin.write = orig;
+      throw new Error("sync write failure");
+    };
+  }
+  return handlers.get(command === "result" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+};
 const results = [];
 const realSetTimeout = setTimeout;
 globalThis.setTimeout = (fn, ms) => realSetTimeout(() => {
