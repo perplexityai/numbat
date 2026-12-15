@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -133,7 +134,7 @@ func LoadSourcesFS(fsys fs.FS, dir string) ([]Source, error) {
 	}
 
 	sources := make([]Source, 0, len(paths))
-	for _, p := range paths {
+	for p := range slices.Values(paths) {
 		f, err := fsys.Open(p)
 		if err != nil {
 			return nil, fmt.Errorf("open rule file %q: %w", p, err)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -768,7 +769,7 @@ cases:
 			check: "rules ok: 1 compiled, 1 tests passed\n",
 		},
 	}
-	for _, c := range cases {
+	for c := range slices.Values(cases) {
 		t.Run(c.name, func(t *testing.T) {
 			if len(c.links) > 0 && runtime.GOOS == "windows" {
 				t.Skip("symlink creation is restricted on windows")
@@ -788,7 +789,7 @@ cases:
 					t.Fatal(err)
 				}
 			}
-			for _, run := range []struct{ command, want string }{{"list", c.list}, {"check", c.check}} {
+			for run := range slices.Values([]struct{ command, want string }{{"list", c.list}, {"check", c.check}}) {
 				out, errb, code := runCLI("rules", run.command, "--no-builtin-rules", "--rules-dir", dir)
 				if code != 0 || out != run.want || errb != "" {
 					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
@@ -813,13 +814,13 @@ expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == 
 	if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
+	for tc := range slices.Values([]struct {
 		name   string
 		target string
 	}{
 		{name: "relative parent target", target: filepath.Join("..", filepath.Base(outside))},
 		{name: "absolute target", target: outside},
-	} {
+	}) {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := filepath.Dir(outside)
 			dir, err := os.MkdirTemp(parent, "rules")
@@ -833,7 +834,7 @@ expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == 
 			if err := os.Symlink(filepath.Join("..data", "rule.yaml"), filepath.Join(dir, "rule.yaml")); err != nil {
 				t.Fatal(err)
 			}
-			for _, command := range []string{"list", "check"} {
+			for command := range slices.Values([]string{"list", "check"}) {
 				out, errb, code := runCLI("rules", command, "--no-builtin-rules", "--rules-dir", dir)
 				if code == 0 || out != "" || !strings.Contains(errb, "resolves outside the rules directory") {
 					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want ..data outside-directory error", command, code, out, errb)
