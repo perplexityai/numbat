@@ -652,9 +652,10 @@ the top level, including nested `items[].path` entries such as
 `team/rule.yaml`. When a rules directory contains a `..data` symlink, numbat
 loads rules and companion tests only from the tree under `..data`, so flat,
 nested, and mixed projections load each file once, and paths in diagnostics
-read `DIR/..data/team/rule.yaml`. The `..data` symlink must name a directory
-inside the rules directory; an absolute target, a target outside the
-directory, or a target that is not a directory fails the load.
+read `DIR/..data/team/rule.yaml`. The `..data` symlink must name, by a single
+path element, a sibling directory that is not itself a symlink, as Kubernetes
+writes it; any other target fails the load, as does a symlink anywhere in the
+tree under `..data`.
 
 ```sh
 numbat scan --rules-dir ./team-rules --rules-dir ./host-rules

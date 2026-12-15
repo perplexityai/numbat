@@ -303,6 +303,45 @@ func TestRuleFilePathsFSRejectsInvalidConfigMapData(t *testing.T) {
 			errSub: "resolves outside the rules directory",
 		},
 		{
+			name: "target through a symlinked parent directory",
+			fsys: fstest.MapFS{
+				"rules/intermediate":  {Data: []byte(".."), Mode: fs.ModeSymlink},
+				"rules/..data":        {Data: []byte("intermediate/outside"), Mode: fs.ModeSymlink},
+				"rules/a.yml":         {Data: []byte("..data/a.yml"), Mode: fs.ModeSymlink},
+				"outside/a.yml":       {Data: []byte("id: a\n")},
+				"outside/team/b.yaml": {Data: []byte("id: b\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "revision directory is a symlink",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01": {Data: []byte("../outside"), Mode: fs.ModeSymlink},
+				"rules/..data":       {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/a.yml":      {Data: []byte("id: a\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "file symlink inside the projection",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01/a.yml": {Data: []byte("../../outside/a.yml"), Mode: fs.ModeSymlink},
+				"rules/..data":             {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/a.yml":            {Data: []byte("id: a\n")},
+			},
+			errSub: "may resolve outside the rules directory",
+		},
+		{
+			name: "directory symlink inside the projection",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01/a.yml": {Data: []byte("id: a\n")},
+				"rules/..2026_01_01/team":  {Data: []byte("../../outside"), Mode: fs.ModeSymlink},
+				"rules/..data":             {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/b.yml":            {Data: []byte("id: b\n")},
+			},
+			errSub: "may resolve outside the rules directory",
+		},
+		{
 			name: "file target",
 			fsys: fstest.MapFS{
 				"rules/..data":       {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
