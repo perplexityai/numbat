@@ -197,8 +197,8 @@ generated host timeout is ten seconds; full semantics are in
 [enforcement.md](enforcement.md#coverage-limits).
 
 Pi enforcement runs up to two persistent `numbat hook --stream` child processes
-per session (`pre-tool` and `post-tool`, roughly 47 MB of resident memory each with the built-in rules)
-and awaits both `tool_call` and `tool_result` replies for up to 9 seconds while
+per session (`pre-tool` and `post-tool`, roughly 47 MB of resident memory each
+with the built-in rules) and awaits both `tool_call` and `tool_result` replies for up to 9 seconds while
 failing open (`tool_result` never blocks). A timeout or protocol error sends
 `SIGKILL` and drops queued results; `session_shutdown` resolves queued waiters
 and closes stdin so in-flight writes finish at EOF before a 9-second `SIGKILL`
