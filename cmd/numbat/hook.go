@@ -13,7 +13,9 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -209,7 +211,13 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		return opts.respond(stdin, stdout, stderr)
 	}
 	opts.engines = &hookEngineCache{}
-	http.DefaultTransport.(*http.Transport).DisableKeepAlives = true
+	if opts.httpURL != "" {
+		transport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
+	}
 	if _, err := opts.engine(); err != nil {
 		if opts.enforce {
 			fmt.Fprintln(stderr, noDecisionMessage)
@@ -232,6 +240,9 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		if !oversized {
 			var response bytes.Buffer
 			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+			if opts.httpClient != nil {
+				opts.httpClient.CloseIdleConnections()
+			}
 			if _, err := stdout.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
@@ -332,6 +343,7 @@ type hookOptions struct {
 	modes            []string
 	file             string
 	httpURL          string
+	httpClient       *http.Client
 	httpBatch        int
 	httpTO           time.Duration
 	httpAuth         string
@@ -375,6 +387,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		defaultMode:   outputModeStdout,
 		file:          outputFile,
 		httpURL:       opts.httpURL,
+		httpClient:    opts.httpClient,
 		httpBatch:     opts.httpBatch,
 		httpTimeout:   opts.httpTO,
 		httpAuth:      opts.httpAuth,
@@ -656,29 +669,50 @@ type hookEngineCache struct {
 }
 
 func hookRulesStamp(dirs []string) (string, error) {
+	const maxRuleFileSize = 4 << 20
 	stamp := sha256.New()
 	for _, dir := range dirs {
 		files := os.DirFS(dir)
-		err := fs.WalkDir(files, ".", func(name string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
+		paths, err := rule.RuleFilePathsFS(files, ".")
+		if err != nil {
+			return "", err
+		}
+		parents := map[string]struct{}{".": {}}
+		for name := range slices.Values(paths) {
+			for parent := path.Dir(name); ; parent = path.Dir(parent) {
+				if _, seen := parents[parent]; seen {
+					break
+				}
+				parents[parent] = struct{}{}
+				paths = append(paths, parent)
 			}
-			if d.IsDir() && name != "." && strings.HasPrefix(d.Name(), ".") {
-				return fs.SkipDir
-			}
+		}
+		for name := range slices.Values(append(paths, ".")) {
 			info, err := fs.Stat(files, name)
 			if err != nil {
-				return err
+				return "", err
 			}
 			modified := info.ModTime()
 			if time.Since(modified).Abs() < hookRulesSettle {
-				return fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
+				return "", fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
 			}
-			_, err = fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond())
-			return err
-		})
-		if err != nil {
-			return "", err
+			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
+				return "", err
+			}
+			if _, ok := parents[name]; ok {
+				continue
+			}
+			f, err := files.Open(name)
+			if err != nil {
+				return "", err
+			}
+			n, readErr := io.Copy(stamp, io.LimitReader(f, maxRuleFileSize+1))
+			if err := errors.Join(readErr, f.Close()); err != nil {
+				return "", err
+			}
+			if n > maxRuleFileSize || n != info.Size() {
+				return "", fmt.Errorf("rules entry %q has unexpected size %d", name, n)
+			}
 		}
 	}
 	return string(stamp.Sum(nil)), nil

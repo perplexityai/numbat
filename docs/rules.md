@@ -644,7 +644,17 @@ Companion tests for sequence rules list the ordered events inside one case.
 
 Pass `--rules-dir DIR` more than once to load multiple operator directories.
 numbat walks each directory recursively in path order and skips companion test
-files.
+files and directories whose names start with `.`, such as `.git` and `.github`.
+
+A Kubernetes ConfigMap or Secret volume stores its files in a hidden revision
+directory, points a `..data` symlink at it, and links each projected key from
+the top level, including nested `items[].path` entries such as
+`team/rule.yaml`. When a rules directory contains a `..data` symlink, numbat
+loads rules and companion tests only from the tree under `..data`, so flat,
+nested, and mixed projections load each file once, and paths in diagnostics
+read `DIR/..data/team/rule.yaml`. The `..data` symlink must name a directory
+inside the rules directory; an absolute target, a target outside the
+directory, or a target that is not a directory fails the load.
 
 ```sh
 numbat scan --rules-dir ./team-rules --rules-dir ./host-rules

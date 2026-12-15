@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/perplexityai/numbat/internal/hook"
+	"github.com/perplexityai/numbat/internal/rule"
 )
 
 const (
@@ -82,7 +83,6 @@ type streamStep struct {
 	unterminated bool
 	rules        map[string]string
 	mtime        streamMtime
-	stale        bool
 	removed      bool
 	mode         os.FileMode
 	fail         error
@@ -251,10 +251,6 @@ func (c streamCase) run(t *testing.T) {
 	t.Setenv(streamUnsetEnv, "")
 	transport := http.DefaultTransport.(*http.Transport)
 	keepAlivesDisabled := transport.DisableKeepAlives
-	t.Cleanup(func() {
-		transport.CloseIdleConnections()
-		transport.DisableKeepAlives = keepAlivesDisabled
-	})
 	sink := &streamSink{}
 	server := httptest.NewUnstartedServer(sink)
 	server.Config.ConnState = sink.track
@@ -273,9 +269,7 @@ func (c streamCase) run(t *testing.T) {
 	rulesDir := filepath.Join(t.TempDir(), "rules")
 	single := c.phase(t, rulesDir, server.URL)
 	for _, step := range c.steps[:len(c.steps)-c.unhandled] {
-		if !step.stale {
-			single.rules.apply(t, step)
-		}
+		single.rules.apply(t, step)
 		if code := run(single.args, strings.NewReader(step.line), &wantOut, singleStderr); code != 0 {
 			t.Fatalf("single invocation of %q: exit=%d stderr=%q", step.line, code, wantErr.String())
 		}
@@ -286,6 +280,9 @@ func (c streamCase) run(t *testing.T) {
 	stream := c.phase(t, rulesDir, server.URL)
 	code := run(append(stream.args, "--stream"), &streamInput{t: t, rules: stream.rules, steps: c.steps}, stdout, stderr)
 
+	if transport.DisableKeepAlives != keepAlivesDisabled {
+		t.Error("stream changed http.DefaultTransport.DisableKeepAlives")
+	}
 	if code != c.exit {
 		t.Errorf("exit = %d, want %d; stderr=%q", code, c.exit, errb.String())
 	}
@@ -306,6 +303,119 @@ func (c streamCase) run(t *testing.T) {
 	}
 	if got, want := sink.connections.Load()-connections, sink.requests.Load()-requests; got != want {
 		t.Errorf("stream opened %d sink connections for %d requests, want one per request", got, want)
+	}
+}
+
+func TestHookStreamUnreadableRule(t *testing.T) {
+	rules := streamRules{dir: t.TempDir(), when: time.Now().Add(-streamRuleAge)}
+	rules.apply(t, streamStep{rules: map[string]string{streamRuleFile: criticalEnforceRule}})
+	opts := hookOptions{ruleDirs: multiFlag{rules.dir}, noBuiltin: true, engines: &hookEngineCache{}}
+	if _, err := opts.engine(); err != nil || opts.engines.eng == nil {
+		t.Fatalf("expected a cached engine, got %v", err)
+	}
+	path := filepath.Join(rules.dir, streamRuleFile)
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+		t.Skip("process can read a mode 000 file")
+	}
+	if _, err := hookRulesStamp(opts.ruleDirs); err == nil {
+		t.Error("stamp succeeded for an unreadable rule")
+	}
+	for range 2 {
+		if _, err := opts.engine(); err == nil || opts.engines.eng != nil {
+			t.Fatal("expected an uncached rule load failure")
+		}
+	}
+}
+
+func TestHookStreamStampCoversLoadedRules(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	dir := t.TempDir()
+	when := time.Now().Add(-streamRuleAge)
+	revisions := map[string]string{"..first": criticalEnforceRule, "..second": streamQuietRule}
+	for revision, body := range revisions {
+		team := filepath.Join(dir, revision, "team")
+		if err := os.MkdirAll(team, streamDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(team, streamRuleFile), []byte(body), streamFileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hidden := filepath.Join(dir, "..first", ".git")
+	if err := os.Mkdir(hidden, streamDirMode); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(dir, rule.ConfigMapDataDir)
+	if err := os.Symlink("..first", data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(rule.ConfigMapDataDir, "team"), filepath.Join(dir, "team")); err != nil {
+		t.Fatal(err)
+	}
+	age := func() {
+		t.Helper()
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.Type()&os.ModeSymlink != 0 {
+				return err
+			}
+			return os.Chtimes(path, when, when)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	age()
+
+	opts := hookOptions{ruleDirs: multiFlag{dir}, noBuiltin: true, engines: &hookEngineCache{}}
+	first, err := opts.engine()
+	if err != nil || opts.engines.eng != first {
+		t.Fatalf("expected a cached engine for the nested projection, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, streamRuleFile), []byte(streamBrokenRule), streamFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if reused, err := opts.engine(); err != nil || reused != first {
+		t.Errorf("a file under a hidden directory replaced the cached engine: %v", err)
+	}
+
+	next := filepath.Join(dir, "..next")
+	if err := os.Symlink("..second", next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, data); err != nil {
+		t.Fatal(err)
+	}
+	age()
+	second, err := opts.engine()
+	if err != nil || second == first {
+		t.Fatalf("a new projection revision kept the cached engine: %v", err)
+	}
+	if opts.engines.eng != second {
+		t.Error("the engine for the new revision was not cached")
+	}
+}
+
+func TestHookStreamHTTPBatches(t *testing.T) {
+	sink := &streamSink{}
+	server := httptest.NewUnstartedServer(sink)
+	server.Config.ConnState = sink.track
+	server.Start()
+	t.Cleanup(server.Close)
+	c := streamCase{agent: "claude", rules: map[string]string{streamRuleFile: criticalEnforceRule}}
+	phase := c.phase(t, filepath.Join(t.TempDir(), "rules"), server.URL)
+	args := append(phase.args, "--stream", "--http-batch-size", "1")
+	var stderr bytes.Buffer
+	if code := run(args, strings.NewReader(strings.Repeat(catEnvPayload+"\n", 2)), io.Discard, &stderr); code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+	}
+	if sink.connections.Load() != 2 || sink.requests.Load() <= 2 {
+		t.Errorf("got %d connections for %d requests, want multiple batches on one connection per frame", sink.connections.Load(), sink.requests.Load())
 	}
 }
 
@@ -346,9 +456,9 @@ func TestHookStream(t *testing.T) {
 			{line: catEnvPayload, rules: quiet, mtime: streamKept},
 			{line: catEnvPayload},
 		}},
-		{name: "rewrite keeping size and modification time is not reloaded", agent: "claude", rules: blocking, steps: []streamStep{
+		{name: "rewrite keeping size and modification time is reloaded", agent: "claude", rules: blocking, steps: []streamStep{
 			{line: catEnvPayload, rules: blocking, mtime: streamAhead},
-			{line: catEnvPayload, rules: quiet, mtime: streamKept, stale: true},
+			{line: catEnvPayload, rules: quiet, mtime: streamKept},
 			{line: catEnvPayload, rules: quiet},
 		}},
 		{name: "unreadable entry disables rule reuse", agent: "claude", rules: blocking, link: streamDanglingLink, steps: []streamStep{
