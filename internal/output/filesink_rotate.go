@@ -29,8 +29,8 @@ type rotatedFile struct {
 	seq  uint64
 }
 
-// rotatedFiles lists regular files named PATH.<19 digits>, oldest first. Other
-// same-prefix files, such as PATH.ship-state, are never rotation segments.
+const maxRotationSequence = 9_999_999_999_999_999_999
+
 func rotatedFiles(path string) ([]rotatedFile, error) {
 	dir, base := filepath.Dir(path), filepath.Base(path)+"."
 	entries, err := os.ReadDir(dir)
@@ -76,7 +76,7 @@ func rotatedName(path string, now int64, retained []rotatedFile) (string, error)
 		seq = retained[n-1].seq + 1
 	}
 	for range 64 {
-		if seq > 9_999_999_999_999_999_999 {
+		if seq > maxRotationSequence {
 			return "", fmt.Errorf("file sink: no remaining 19-digit suffix for %s", path)
 		}
 		name := fmt.Sprintf("%s.%019d", path, seq)

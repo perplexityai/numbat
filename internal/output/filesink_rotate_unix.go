@@ -112,7 +112,9 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 	defer func() {
 		_ = syscall.Flock(fd, syscall.LOCK_UN)
 		if s.file == nil {
-			_ = file.Close()
+			if closeErr := file.Close(); closeErr != nil {
+				_, _ = fmt.Fprintf(s.rot.Log, "file sink: close rotated segment for %s: %v\n", s.path, closeErr)
+			}
 		}
 	}()
 	info, err := s.file.Stat()
