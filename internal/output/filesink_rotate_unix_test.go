@@ -287,6 +287,41 @@ func TestMixedAppendBurst(t *testing.T) {
 	}
 }
 
+func TestAppendWithoutDirectoryReadPermission(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 0300 directories")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "records.ndjson")
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	sink, err := NewFileSinkAppend(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sink.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	record := rotateRecord("hook", 0)
+	if _, err := sink.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, record) {
+		t.Fatalf("active file = %q, %v; want %q", data, err, record)
+	}
+}
+
 func TestAppendWriteAfterClose(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.ndjson")
 	sink, err := NewFileSinkAppend(path)
