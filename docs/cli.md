@@ -673,8 +673,10 @@ below.
                              mode, and it is not chmodded by path afterward.
                              Any local process running as the same user can
                              connect; place PATH in a directory only that
-                             user can enter. A stale socket at PATH is
-                             replaced, and any other file is refused.
+                             user can enter. A socket at PATH is replaced
+                             only when connecting to it is refused; a live,
+                             busy, or unreachable socket and any other file
+                             are refused.
                              SIGINT or SIGTERM stops accepting, waits up to
                              8 seconds for in-flight exchanges, removes the
                              socket, and exits 0.

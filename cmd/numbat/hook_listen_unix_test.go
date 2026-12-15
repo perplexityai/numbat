@@ -439,3 +439,40 @@ func TestHookListenBindsOwnerOnlyUnderPermissiveUmask(t *testing.T) {
 		t.Errorf("umask after bind = %o, want the caller's 0", got)
 	}
 }
+
+func TestHookListenKeepsSocketItCannotProbe(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses socket file permissions")
+	}
+	args, _ := listenArgs(t)
+	sock := listenSocketPath(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0); err != nil {
+		t.Fatal(err)
+	}
+	errb := &syncBuffer{}
+	exit := make(chan int, 1)
+	go func() {
+		exit <- run(append(args, "--stream", "--listen", sock), strings.NewReader(""), &bytes.Buffer{}, errb)
+	}()
+	select {
+	case code := <-exit:
+		if code != 1 {
+			t.Errorf("exit = %d, want 1", code)
+		}
+	case <-time.After(listenWait):
+		s := &listenServer{t: t, exit: exit}
+		s.stop()
+		t.Fatalf("server replaced a socket it could not probe; stderr=%q", errb.String())
+	}
+	if want := "refusing to remove it"; !strings.Contains(errb.String(), want) {
+		t.Errorf("stderr = %q, want %q", errb.String(), want)
+	}
+	if info, err := os.Lstat(sock); err != nil || info.Mode().Perm() != 0 {
+		t.Errorf("live socket replaced: %v", err)
+	}
+}

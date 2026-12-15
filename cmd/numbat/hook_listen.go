@@ -120,7 +120,6 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 		mu.Unlock()
 		fmt.Fprintf(stderr, "hook: closed connections still busy after %s\n", hookListenGrace)
 	}
-	_ = removeHookSocket(path)
 	return 0
 }
 
@@ -142,7 +141,9 @@ func listenHookSocket(path string) (*net.UnixListener, error) {
 }
 
 // removeHookSocket removes a stale socket at path. It refuses a non-socket
-// and a socket that still accepts connections.
+// and any socket whose probe fails other than with ECONNREFUSED, because a
+// full accept queue, a permission error, or a timeout can come from a live
+// server.
 func removeHookSocket(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -154,9 +155,13 @@ func removeHookSocket(path string) error {
 	if info.Mode().Type() != fs.ModeSocket {
 		return fmt.Errorf("%s exists and is not a socket; refusing to remove it", path)
 	}
-	if conn, err := net.DialTimeout("unix", path, hookListenProbe); err == nil {
+	conn, err := net.DialTimeout("unix", path, hookListenProbe)
+	if err == nil {
 		_ = conn.Close()
 		return fmt.Errorf("%s is already being served", path)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("probe existing socket %s: %w; refusing to remove it", path, err)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove stale socket %s: %w", path, err)
