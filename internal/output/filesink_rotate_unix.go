@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -80,11 +81,25 @@ func (s *rotatingFileSink) reopen() {
 	}
 }
 
-func (s *rotatingFileSink) Write(p []byte) (int, error) {
+func (s *rotatingFileSink) Write(p []byte) (n int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return 0, os.ErrClosed
+	}
+	dir, err := os.Open(filepath.Dir(s.path))
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		err = errors.Join(err, dir.Close())
+	}()
+	lock := syscall.LOCK_SH
+	if s.rot.MaxBytes > 0 {
+		lock = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(dir.Fd()), lock); err != nil {
+		return 0, err
 	}
 	for range rotateReopenLimit {
 		if s.file == nil {
