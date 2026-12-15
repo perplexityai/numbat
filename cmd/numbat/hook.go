@@ -415,6 +415,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	if err != nil {
 		return false, "", "", err
 	}
+	rotationLog := stderr
+	var rotationDiagnostics strings.Builder
+	if opts.enforce {
+		rotationLog = &rotationDiagnostics
+	}
 	sink, err := buildSink(sinkConfig{
 		modes:         opts.modes,
 		defaultMode:   outputModeStdout,
@@ -434,7 +439,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		fileMaxBytes: opts.fileMaxBytes,
 		fileKeep:     opts.fileKeep,
 		fileFlagsSet: fileFlagsSet,
-		rotationLog:  stderr,
+		rotationLog:  rotationLog,
 	}, stderr)
 	if err != nil {
 		return false, "", "", err
@@ -447,8 +452,14 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	} else {
 		em = output.NewWithSink(sink, stderr, run, contentEmitterOptions(opts.content, opts.contentScope, opts.maxRecordBytes)...)
 	}
+	flushRotationDiagnostics := func() {
+		for line := range strings.Lines(rotationDiagnostics.String()) {
+			em.Diag("warn", strings.TrimSuffix(line, "\n"))
+		}
+	}
 	closeWithDiagnostic := func(err error) error {
 		em.Diag("error", err.Error())
+		flushRotationDiagnostics()
 		return errors.Join(err, em.Close())
 	}
 
@@ -563,6 +574,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			processErr = errors.Join(processErr, fmt.Errorf("emit enforcement decision %s: %w", decision.DecisionID, emitErr))
 		}
 	}
+	flushRotationDiagnostics()
 	recordErrors := em.Stats().RecordErrors
 
 	// Close the sink before deciding to block: a sink error means the run did not

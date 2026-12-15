@@ -57,10 +57,10 @@ func newAppendSink(path string) (Sink, error) {
 }
 
 type rotatingFileSink struct {
-	mu   sync.Mutex
-	path string
-	rot  FileRotation
-	file *os.File
+	mu     sync.Mutex
+	path   string
+	rot    FileRotation
+	file   *os.File
 	closed bool
 }
 
@@ -104,12 +104,16 @@ func (s *rotatingFileSink) Write(p []byte) (int, error) {
 // writeLocked writes p under the file lock. retry reports that the descriptor
 // no longer names the active file and must be reopened before writing.
 func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) {
-	fd := int(s.file.Fd())
+	file := s.file
+	fd := int(file.Fd())
 	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
 		return 0, false, err
 	}
 	defer func() {
 		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		if s.file == nil {
+			_ = file.Close()
+		}
 	}()
 	info, err := s.file.Stat()
 	if err != nil {
@@ -173,6 +177,7 @@ func (s *rotatingFileSink) rotateLocked() error {
 	if err := os.Rename(s.path, name); err != nil {
 		return err
 	}
+	s.file = nil
 	retained = append(retained, rotatedFile{path: name})
 	pruneRotated(retained, s.rot.Keep, s.rot.Log)
 	// ship waits while the input path is missing, so recreate the active
