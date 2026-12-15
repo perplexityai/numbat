@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -80,6 +81,8 @@ type shipRead struct {
 	drainedID        string
 	activeFileID     string
 	modTime          time.Time
+	nativeSeq        uint64
+	hasNative        bool
 	rotated          bool
 	reset            bool
 	skippedOversized bool
@@ -421,7 +424,12 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 			if batch.rotated {
 				if cursor.rotationEOFID == batch.fileID && cursor.rotationEOFOffset == cursor.checkpoint.Offset {
 					drained := appendShipFileID(cursor.checkpoint.DrainedFileIDs, batch.drainedID)
-					nextID, err := nextRotatedShipFileID(inputPath, drained, batch.modTime)
+					current := rotatedShipCandidate{
+						modTime:   batch.modTime,
+						nativeSeq: batch.nativeSeq,
+						hasNative: batch.hasNative,
+					}
+					nextID, err := nextRotatedShipFileIDAfter(inputPath, drained, current)
 					if err != nil {
 						return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
 					}
@@ -555,6 +563,11 @@ func readShipBatch(path string, checkpoint shipCheckpoint, maxBytes int64) (ship
 			return shipRead{}, err
 		}
 	}
+	var nativeSeq uint64
+	var hasNative bool
+	if source.rotated {
+		nativeSeq, hasNative = parseNativeRotatedSeq(filepath.Base(path), filepath.Base(source.file.Name()))
+	}
 	return shipRead{
 		blob:             buf.Bytes(),
 		n:                consumed,
@@ -562,6 +575,8 @@ func readShipBatch(path string, checkpoint shipCheckpoint, maxBytes int64) (ship
 		drainedID:        drainedID,
 		activeFileID:     source.activeFileID,
 		modTime:          info.ModTime(),
+		nativeSeq:        nativeSeq,
+		hasNative:        hasNative,
 		rotated:          source.rotated,
 		skippedOversized: skipped,
 		guard:            skippedGuard,
@@ -692,6 +707,44 @@ type rotatedShipCandidate struct {
 	fileID    string
 	drainedID string
 	modTime   time.Time
+	nativeSeq uint64
+	hasNative bool
+}
+
+func parseNativeRotatedSeq(base, name string) (uint64, bool) {
+	suffix, ok := strings.CutPrefix(name, base+".")
+	if !ok || len(suffix) != 19 {
+		return 0, false
+	}
+	for i := range len(suffix) {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return 0, false
+		}
+	}
+	seq, err := strconv.ParseUint(suffix, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return seq, true
+}
+
+func rotatedCandidateOrderKey(c rotatedShipCandidate) (int64, int64) {
+	if c.hasNative {
+		return int64(c.nativeSeq / 1_000_000_000), int64(c.nativeSeq % 1_000_000_000)
+	}
+	return c.modTime.Unix(), int64(c.modTime.Nanosecond())
+}
+
+func rotatedCandidateBefore(a, b rotatedShipCandidate) bool {
+	if !b.hasNative && b.modTime.IsZero() {
+		return false
+	}
+	aSec, aNSec := rotatedCandidateOrderKey(a)
+	bSec, bNSec := rotatedCandidateOrderKey(b)
+	if aSec != bSec {
+		return aSec < bSec
+	}
+	return aNSec < bNSec
 }
 
 // retainedShipSegments lists the retained numbat record files rotated from
@@ -743,14 +796,25 @@ func retainedShipSegments(activePath string) ([]rotatedShipCandidate, error) {
 			continue
 		}
 		if valid {
-			candidates = append(candidates, rotatedShipCandidate{name: entry.Name(), fileID: candidateID, drainedID: candidateDrainedID, modTime: info.ModTime()})
+			nativeSeq, hasNative := parseNativeRotatedSeq(base, entry.Name())
+			candidates = append(candidates, rotatedShipCandidate{
+				name:      entry.Name(),
+				fileID:    candidateID,
+				drainedID: candidateDrainedID,
+				modTime:   info.ModTime(),
+				nativeSeq: nativeSeq,
+				hasNative: hasNative,
+			})
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].modTime.Equal(candidates[j].modTime) {
-			return candidates[i].name < candidates[j].name
+		if rotatedCandidateBefore(candidates[i], candidates[j]) {
+			return true
 		}
-		return candidates[i].modTime.Before(candidates[j].modTime)
+		if rotatedCandidateBefore(candidates[j], candidates[i]) {
+			return false
+		}
+		return candidates[i].name < candidates[j].name
 	})
 	return candidates, candidateErr
 }
@@ -759,12 +823,16 @@ func retainedShipSegments(activePath string) ([]rotatedShipCandidate, error) {
 // not already been drained. This keeps a long outage spanning several rotations
 // from jumping directly from the oldest retained file to the active file.
 func nextRotatedShipFileID(activePath string, drained []string, currentModTime time.Time) (string, error) {
+	return nextRotatedShipFileIDAfter(activePath, drained, rotatedShipCandidate{modTime: currentModTime})
+}
+
+func nextRotatedShipFileIDAfter(activePath string, drained []string, current rotatedShipCandidate) (string, error) {
 	candidates, candidateErr := retainedShipSegments(activePath)
 	for _, candidate := range candidates {
 		// A retained file older than the segment just drained is a backup or
 		// duplicate, not the next rotation. Equal timestamps remain eligible so
 		// coarse filesystems favor replay over skipping a segment.
-		if !containsShipFileID(drained, candidate.drainedID) && !candidate.modTime.Before(currentModTime) {
+		if !containsShipFileID(drained, candidate.drainedID) && !rotatedCandidateBefore(candidate, current) {
 			return candidate.fileID, nil
 		}
 	}

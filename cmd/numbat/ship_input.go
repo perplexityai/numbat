@@ -56,7 +56,7 @@ func markShipSegmentsPassed(inputPath string, cp *shipCheckpoint, active bool) e
 	for _, candidate := range candidates {
 		// A segment already gone passes nothing, which can replay retained
 		// segments but never skips one.
-		if active || (target != nil && candidate.modTime.Before(target.modTime)) {
+		if active || (target != nil && rotatedCandidateBefore(candidate, *target)) {
 			passed = append(passed, candidate.drainedID)
 		}
 	}

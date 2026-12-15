@@ -510,3 +510,79 @@ func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
 		t.Fatalf("delivered %d records:\ngot  %v\nwant %v", len(got), got, want)
 	}
 }
+
+func TestShipOrdersNativeRotationsBySuffixAcrossBackwardClockStep(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		startOnA bool
+	}{
+		{name: "from fresh state", startOnA: false},
+		{name: "from earlier segment", startOnA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			inputPath := filepath.Join(dir, "records.ndjson")
+			statePath := inputPath + ".ship-state"
+
+			segA := fmt.Sprintf("%s.%019d", inputPath, uint64(1700000000000000000))
+			segB := fmt.Sprintf("%s.%019d", inputPath, uint64(1700000000000000001))
+			lineA := `{"record_type":"event","event_id":"seg-a"}`
+			lineB := `{"record_type":"event","event_id":"seg-b"}`
+			lineActive := `{"record_type":"event","event_id":"active-0"}`
+			if err := os.WriteFile(segA, []byte(lineA+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(segB, []byte(lineB+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(inputPath, []byte(lineActive+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().Truncate(time.Second)
+			earlier := now.Add(-time.Hour)
+			if err := os.Chtimes(segA, now, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(segB, earlier, earlier); err != nil {
+				t.Fatal(err)
+			}
+
+			cursor := newTestShipCursor()
+			if tc.startOnA {
+				f, err := openShipInput(segA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				idA, err := shipFileIdentity(f)
+				_ = f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor = shipCursor{checkpoint: newShipCheckpoint(testShipDestination, idA, 0, nil)}
+			}
+
+			sink := newFlakySink()
+			sink.healthy.Store(true)
+			defer sink.srv.Close()
+			factory := newSinkFactory(sink.srv.URL)
+
+			for range 8 {
+				var err error
+				cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var got []string
+			for _, line := range sink.deliveredLines() {
+				got = append(got, string(line))
+			}
+			want := []string{lineA, lineB, lineActive}
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+			}
+		})
+	}
+}
