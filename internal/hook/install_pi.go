@@ -72,25 +72,35 @@ function stopStream(s) {
 }
 
 function closeStream(s) {
-  if (streams[s.lifecycle] !== s) return;
+  if (streams[s.lifecycle] !== s) return Promise.resolve();
   delete streams[s.lifecycle];
   for (const reply of s.pending.splice(0)) reply(undefined);
-  if (s.child.exitCode !== null || s.child.signalCode !== null) return;
-  const kill = setTimeout(() => {
+  if (s.child.exitCode !== null || s.child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const killChild = () => {
+      try {
+        s.child.kill("SIGKILL");
+      } catch (_) {}
+    };
+    const done = () => {
+      clearTimeout(kill);
+      s.child.off("exit", done);
+      process.off("exit", killChild);
+      resolve();
+    };
+    const kill = setTimeout(() => {
+      killChild();
+      done();
+    }, NUMBAT_DEADLINE_MS);
+    s.child.once("exit", done);
+    process.once("exit", killChild);
     try {
-      s.child.kill("SIGKILL");
-    } catch (_) {}
-  }, NUMBAT_DEADLINE_MS);
-  kill.unref?.();
-  s.child.once("exit", () => clearTimeout(kill));
-  try {
-    s.child.stdin.end();
-  } catch (_) {
-    clearTimeout(kill);
-    try {
-      s.child.kill("SIGKILL");
-    } catch (_) {}
-  }
+      s.child.stdin.end();
+    } catch (_) {
+      killChild();
+      done();
+    }
+  });
 }
 
 function startStream(lifecycle) {
@@ -180,8 +190,8 @@ export default function (pi) {
     }));
   });
   pi.on("session_shutdown", async (event, ctx) => {
-    Object.values(streams).forEach(closeStream);
     forward("session-end", body(ctx, { reason: event.reason }));
+    await Promise.all(Object.values(streams).map(closeStream));
   });
 }
 `)

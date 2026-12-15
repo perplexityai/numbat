@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "session shutdown ends stdin for clean exit", batches: [][]string{{"allow"}}, shutdown: "pre-tool", want: "allow 0", log: "start\n"},
 		{name: "session shutdown lets in-flight tool result finish", shutdown: "inflight-result", want: "allow 0", log: "start\nflushed\n"},
 		{name: "session shutdown falls back to SIGKILL when stub ignores EOF", batches: [][]string{{"hang"}}, shutdown: "pre-tool", deadlineMS: 100, want: "allow deadline SIGKILL", log: "start\n"},
+		{name: "session shutdown kills stalled stub before host exits", batches: [][]string{{"hang"}}, shutdown: "detached-hang", deadlineMS: 100, want: "allow deadline", log: "start\n"},
 	}
 	for _, name := range []string{"node", "bun"} {
 		host, err := exec.LookPath(name)
@@ -49,6 +51,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				}
 				dir := t.TempDir()
 				logPath := filepath.Join(dir, "stub.log")
+				pidPath := filepath.Join(dir, "stub.pid")
 				stub := filepath.Join(dir, "numbat")
 				if err := os.WriteFile(stub, []byte(fmt.Sprintf(piStreamStub, host, logPath)), 0o700); err != nil {
 					t.Fatal(err)
@@ -62,9 +65,20 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS)).CombinedOutput()
+				out, err := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS), pidPath).CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s harness: %v\n%s", name, err, out)
+				}
+				if tt.shutdown == "detached-hang" {
+					pidData, err := os.ReadFile(pidPath)
+					if err != nil {
+						t.Fatalf("read stub pid: %v", err)
+					}
+					pidStr := string(bytes.TrimSpace(pidData))
+					check, err := exec.Command(host, "-e", piPIDDeadCheck, pidStr).CombinedOutput()
+					if err != nil {
+						t.Errorf("stalled stub pid %s outlived host exit: %v\n%s", pidStr, err, check)
+					}
 				}
 				if got := strings.TrimSpace(string(out)); got != tt.want {
 					t.Errorf("results = %q, want %q", got, tt.want)
@@ -112,7 +126,33 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 });
 `
 
+const piPIDDeadCheck = `
+const pid = Number(process.argv[1]);
+const deadline = Date.now() + 500;
+const alive = () => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    if (e.code === "ESRCH") return false;
+    throw e;
+  }
+};
+const timer = setInterval(() => {
+  if (!alive()) {
+    clearInterval(timer);
+    process.exit(0);
+  }
+  if (Date.now() >= deadline) {
+    clearInterval(timer);
+    try { process.kill(pid, "SIGKILL"); } catch (_) {}
+    process.exit(1);
+  }
+}, 10);
+`
+
 const piStreamHarness = `
+import { writeFileSync } from "node:fs";
 forward = () => {};
 const handlers = new Map();
 install({ on(name, handler) { handlers.set(name, handler); } });
@@ -148,6 +188,10 @@ if (shutdown === "inflight-result") {
   const result = await inflight;
   results.push(result?.block === true ? "block" : "allow");
   results.push(await exited);
+} else if (shutdown === "detached-hang") {
+  const child = streams["pre-tool"]?.child;
+  if (child?.pid) writeFileSync(process.argv[5], String(child.pid));
+  await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
 } else if (shutdown) {
   const child = streams[shutdown]?.child;
   const exited = new Promise((resolve) => (child ? child.once("exit", (code, signal) => resolve(signal ?? String(code))).ref() : resolve("none")));
