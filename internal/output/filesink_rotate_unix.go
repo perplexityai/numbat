@@ -89,7 +89,7 @@ func (s *rotatingFileSink) Write(p []byte) (n int, err error) {
 	}
 	dir, err := os.Open(filepath.Dir(s.path))
 	if err != nil {
-		return 0, err
+		return s.writeActive(p)
 	}
 	defer func() {
 		err = errors.Join(err, dir.Close())
@@ -98,9 +98,13 @@ func (s *rotatingFileSink) Write(p []byte) (n int, err error) {
 	if s.rot.MaxBytes > 0 {
 		lock = syscall.LOCK_EX
 	}
-	if err := syscall.Flock(int(dir.Fd()), lock); err != nil {
+	if err := syscall.Flock(int(dir.Fd()), lock); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 		return 0, err
 	}
+	return s.writeActive(p)
+}
+
+func (s *rotatingFileSink) writeActive(p []byte) (int, error) {
 	for range rotateReopenLimit {
 		if s.file == nil {
 			if err := s.open(); err != nil {
