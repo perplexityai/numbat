@@ -261,7 +261,11 @@ func TestMixedAppendBurst(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer sinks[i].Close()
+		t.Cleanup(func() {
+			if err := sinks[i].Close(); err != nil {
+				t.Errorf("close writer %d: %v", i, err)
+			}
+		})
 	}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
