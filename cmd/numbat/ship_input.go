@@ -133,13 +133,13 @@ func isShipRecordFile(f *os.File) (bool, error) {
 	return true, nil
 }
 
-func appendShipFileID(ids []string, id string) []string {
+func appendShipFileID(ids []string, id string, limit int) []string {
 	out := append([]string(nil), ids...)
 	if id != "" && !containsShipFileID(out, id) {
 		out = append(out, id)
 	}
-	if len(out) > maxShipDrainedFileIDs {
-		out = out[len(out)-maxShipDrainedFileIDs:]
+	if len(out) > limit {
+		out = out[len(out)-limit:]
 	}
 	return out
 }

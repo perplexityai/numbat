@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,8 +74,14 @@ type sinkConfig struct {
 	fileKeep     int
 	fileFlagsSet []string
 	rotationLog  io.Writer
-	// httpContext, when non-nil, is attached to every HTTP request.
-	httpContext context.Context
+	maxFileKeep  int
+}
+
+func (cfg sinkConfig) fileKeepLimit() int {
+	if cfg.maxFileKeep > 0 {
+		return cfg.maxFileKeep
+	}
+	return maxOutputFileKeep
 }
 
 // Rotation flags shared by the long-running append writers.
@@ -140,8 +145,8 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 	if cfg.fileMaxBytes < 0 {
 		return nil, fmt.Errorf("--output-file-max-bytes must be non-negative, got %d", cfg.fileMaxBytes)
 	}
-	if cfg.fileMaxBytes > 0 && (cfg.fileKeep < 1 || cfg.fileKeep > maxOutputFileKeep) {
-		return nil, fmt.Errorf("--output-file-keep must be between 1 and %d, got %d", maxOutputFileKeep, cfg.fileKeep)
+	if keepLimit := cfg.fileKeepLimit(); cfg.fileMaxBytes > 0 && (cfg.fileKeep < 1 || cfg.fileKeep > keepLimit) {
+		return nil, fmt.Errorf("--output-file-keep must be between 1 and %d, got %d", keepLimit, cfg.fileKeep)
 	}
 	if !sel.http && cfg.httpURL != "" {
 		return nil, fmt.Errorf("--http-url is only valid when --output includes http")
@@ -199,7 +204,6 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 			UserAgent:      model.ToolName + "/" + version.String(),
 			AllowInsecure:  cfg.allowInsecure,
 			Gzip:           cfg.gzip,
-			Context:        cfg.httpContext,
 		})
 		if err != nil {
 			return nil, err

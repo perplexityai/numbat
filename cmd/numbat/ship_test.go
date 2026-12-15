@@ -121,7 +121,7 @@ func newSinkFactory(url string) shipSinkFactory {
 			httpMaxBuffer: shipHTTPBufferBytes,
 			httpTimeout:   5 * time.Second,
 			httpAuth:      output.AuthNone,
-			httpContext:   ctx,
+			httpClient:    shipHTTPClient(ctx, 5*time.Second),
 		}, io.Discard)
 	}
 }
@@ -369,7 +369,7 @@ func TestShipStopsBetweenSplitRequests(t *testing.T) {
 
 	factory := newSinkFactory(srv.URL)
 	requests := func(context.Context) (output.Sink, error) {
-		return factory(context.Background())
+		return factory(t.Context())
 	}
 	cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, requests, io.Discard)
 	if !errors.Is(err, context.Canceled) || attempts.Load() != 2 {
@@ -1083,7 +1083,7 @@ func TestShipDrainsImmediatelyOnStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	go func() {
-		done <- runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(sink.srv.URL), io.Discard)
+		done <- runShipLoop(ctx, shipRun{inputPath: inputPath, statePath: statePath, destination: testShipDestination, poll: time.Hour, maxBatchBytes: maxShipBatchBytes, factory: newSinkFactory(sink.srv.URL), stderr: io.Discard})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for sink.uniqueDelivered() != 5 {

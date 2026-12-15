@@ -14,7 +14,6 @@ package output
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -97,9 +96,6 @@ type HTTPConfig struct {
 	// HTTPClient is used for the POST; tests inject a stub. Defaults to a
 	// client with Timeout.
 	HTTPClient *http.Client
-	// Context, when non-nil, is attached to every request: canceling it
-	// aborts a POST in flight. Timeout still bounds each request.
-	Context context.Context
 }
 
 // SinkStats reports best-effort delivery counters. RecordsSent counts NDJSON
@@ -477,11 +473,7 @@ func (h *HTTPSink) flushLocked() error {
 		wireBody = gz.Bytes()
 	}
 
-	ctx := h.cfg.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.URL, bytes.NewReader(wireBody))
+	req, err := http.NewRequest(http.MethodPost, h.cfg.URL, bytes.NewReader(wireBody))
 	if err != nil {
 		return errors.New("http sink: build request failed")
 	}

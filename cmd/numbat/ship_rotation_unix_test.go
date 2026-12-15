@@ -359,7 +359,7 @@ func TestShipDrainsBeforeExitOnShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for run := range 2 {
-		if code := runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(sink.srv.URL), io.Discard); code != 0 {
+		if code := runShipLoop(ctx, shipRun{inputPath: inputPath, statePath: statePath, destination: testShipDestination, poll: time.Hour, maxBatchBytes: maxShipBatchBytes, factory: newSinkFactory(sink.srv.URL), stderr: io.Discard}); code != 0 {
 			t.Fatalf("run %d: runShipLoop returned %d", run, code)
 		}
 		var got []string
@@ -391,13 +391,13 @@ func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	signaled, signal := context.WithCancel(context.Background())
+	signaled, signal := context.WithCancel(t.Context())
 	signal()
 	shutdown, cancel := shipShutdownContext(signaled, 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	var stderr bytes.Buffer
-	if code := finishShip(shutdown, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), &stderr); code != 0 {
+	if code := finishShip(shutdown, shipRun{inputPath: inputPath, statePath: statePath, maxBatchBytes: maxShipBatchBytes, factory: newSinkFactory(srv.URL), stderr: &stderr}, newTestShipCursor()); code != 0 {
 		t.Fatalf("finishShip returned %d", code)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -436,9 +436,6 @@ func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
 // A request in flight at the shutdown signal shares the final drain's single
 // deadline instead of running to --http-timeout before a fresh budget starts.
 func TestShipShutdownSharesOneDeadline(t *testing.T) {
-	old := shipFinalDrainTimeout
-	shipFinalDrainTimeout = 300 * time.Millisecond
-	defer func() { shipFinalDrainTimeout = old }()
 	dir := t.TempDir()
 	inputPath := filepath.Join(dir, "records.ndjson")
 	statePath := inputPath + ".ship-state"
@@ -452,12 +449,12 @@ func TestShipShutdownSharesOneDeadline(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
-	ctx, signal := context.WithCancel(context.Background())
+	ctx, signal := context.WithCancel(t.Context())
 	defer signal()
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(srv.URL), &stderr)
+		done <- runShipLoop(ctx, shipRun{inputPath: inputPath, statePath: statePath, destination: testShipDestination, poll: time.Hour, maxBatchBytes: maxShipBatchBytes, factory: newSinkFactory(srv.URL), stderr: &stderr, finalDrainTimeout: 300 * time.Millisecond})
 	}()
 	select {
 	case <-started:
@@ -492,7 +489,7 @@ func TestShipDrainedFileIDsCapSurvivesRestart(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "records.ndjson.ship-state")
 	var drained []string
 	for i := range maxShipDrainedFileIDs + 5 {
-		drained = appendShipFileID(drained, fmt.Sprintf("seg-%04d", i))
+		drained = appendShipFileID(drained, fmt.Sprintf("seg-%04d", i), maxShipDrainedFileIDs)
 	}
 	if len(drained) != maxShipDrainedFileIDs {
 		t.Fatalf("len(drained) = %d, want %d", len(drained), maxShipDrainedFileIDs)
@@ -515,7 +512,7 @@ func TestShipDrainedFileIDsCapSurvivesRestart(t *testing.T) {
 }
 
 func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	inputPath := filepath.Join(dir, "records.ndjson")
 	statePath := inputPath + ".ship-state"
@@ -555,7 +552,7 @@ func TestShipDoesNotLoopWhenRetainedSegmentsExceedCap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			drained = appendShipFileID(drained, id)
+			drained = appendShipFileID(drained, id, maxShipDrainedFileIDs)
 		}
 	}
 	activeLine := `{"record_type":"event","event_id":"active-0"}`
@@ -601,7 +598,7 @@ func TestShipOrdersNativeRotationsBySuffixAcrossBackwardClockStep(t *testing.T) 
 		{name: "from earlier segment", startOnA: true},
 	}) {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			dir := t.TempDir()
 			inputPath := filepath.Join(dir, "records.ndjson")
 			statePath := inputPath + ".ship-state"
@@ -680,7 +677,7 @@ func TestShipUnreadableSiblingDoesNotStallActiveFileAtOffsetZero(t *testing.T) {
 		{name: "unreadable native-named sibling while active matches checkpoint", siblingName: fmt.Sprintf("records.ndjson.%019d", uint64(1700000000000000099))},
 	}) {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			dir := t.TempDir()
 			inputPath := filepath.Join(dir, "records.ndjson")
 			statePath := inputPath + ".ship-state"
