@@ -159,9 +159,10 @@ const ConfigMapDataDir = "..data"
 // below the walk root whose names start with "." are skipped. When dir holds a
 // ConfigMapDataDir symlink to a directory inside dir, as a Kubernetes
 // ConfigMap or Secret volume does, only the tree under dir/..data is walked so
-// each projected file, flat or nested, is listed once under that prefix. A
-// ..data symlink whose target is absolute, leaves dir, or is not a directory
-// is an error.
+// each projected file, flat or nested, is listed once under that prefix. The
+// ..data symlink must name a sibling directory of dir/..data by a single path
+// element, and that directory must not itself be a symlink; any other target
+// is an error, as is a symlink anywhere in the tree under dir/..data.
 func RuleFilePathsFS(fsys fs.FS, dir string) ([]string, error) {
 	return ruleTreePaths(fsys, dir, func(p string) bool { return !IsRuleTestFile(p) })
 }
@@ -173,7 +174,7 @@ func RuleTestFilePathsFS(fsys fs.FS, dir string) ([]string, error) {
 }
 
 func ruleTreePaths(fsys fs.FS, dir string, keep func(string) bool) ([]string, error) {
-	root, err := ruleTreeRoot(fsys, dir)
+	root, projected, err := ruleTreeRoot(fsys, dir)
 	if err != nil {
 		return nil, fmt.Errorf("walk rules %q: %w", dir, err)
 	}
@@ -181,6 +182,9 @@ func ruleTreePaths(fsys fs.FS, dir string, keep func(string) bool) ([]string, er
 	walkErr := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if projected && d.Type() == fs.ModeSymlink {
+			return fmt.Errorf("symlink %q inside %s projection may resolve outside the rules directory", p, ConfigMapDataDir)
 		}
 		if d.IsDir() {
 			if p != root && strings.HasPrefix(d.Name(), ".") {
@@ -203,32 +207,35 @@ func ruleTreePaths(fsys fs.FS, dir string, keep func(string) bool) ([]string, er
 	return paths, nil
 }
 
-func ruleTreeRoot(fsys fs.FS, dir string) (string, error) {
+func ruleTreeRoot(fsys fs.FS, dir string) (string, bool, error) {
 	data := path.Join(dir, ConfigMapDataDir)
 	info, err := fs.Lstat(fsys, data)
 	if errors.Is(err, fs.ErrNotExist) {
-		return dir, nil
+		return dir, false, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if info.Mode().Type() != fs.ModeSymlink {
-		return dir, nil
+		return dir, false, nil
 	}
 	target, err := fs.ReadLink(fsys, data)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	revision := path.Clean(filepath.ToSlash(target))
-	if path.IsAbs(target) || filepath.IsAbs(target) || revision == "." || !fs.ValidPath(revision) {
-		return "", fmt.Errorf("%s -> %q resolves outside the rules directory", ConfigMapDataDir, target)
+	revision := filepath.ToSlash(target)
+	if filepath.IsAbs(target) || !fs.ValidPath(revision) || revision == "." || strings.Contains(revision, "/") {
+		return "", false, fmt.Errorf("%s -> %q resolves outside the rules directory", ConfigMapDataDir, target)
 	}
 	revInfo, err := fs.Lstat(fsys, path.Join(dir, revision))
 	if err != nil {
-		return "", fmt.Errorf("%s -> %q: %w", ConfigMapDataDir, target, err)
+		return "", false, fmt.Errorf("%s -> %q: %w", ConfigMapDataDir, target, err)
+	}
+	if revInfo.Mode().Type() == fs.ModeSymlink {
+		return "", false, fmt.Errorf("%s -> %q resolves outside the rules directory", ConfigMapDataDir, target)
 	}
 	if !revInfo.IsDir() {
-		return "", fmt.Errorf("%s -> %q is not a directory", ConfigMapDataDir, target)
+		return "", false, fmt.Errorf("%s -> %q is not a directory", ConfigMapDataDir, target)
 	}
-	return data, nil
+	return data, true, nil
 }
