@@ -52,7 +52,7 @@ func NewFileSinkAppend(path string) (Sink, error) {
 			return nil, fmt.Errorf("file sink: create parent directory %q: %w", dir, err)
 		}
 	}
-	return openFileSink(path, true)
+	return newAppendSink(path)
 }
 
 // openFileSink performs the shared redirect-refusing open and Unix mode

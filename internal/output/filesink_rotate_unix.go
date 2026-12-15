@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -41,12 +40,16 @@ func NewFileSinkAppendRotating(path string, rot FileRotation) (Sink, error) {
 	if rot.Log == nil {
 		rot.Log = io.Discard
 	}
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("file sink: create parent directory %q: %w", dir, err)
-		}
+	sink, err := NewFileSinkAppend(path)
+	if err != nil {
+		return nil, err
 	}
-	s := &rotatingFileSink{path: path, rot: rot}
+	sink.(*rotatingFileSink).rot = rot
+	return sink, nil
+}
+
+func newAppendSink(path string) (Sink, error) {
+	s := &rotatingFileSink{path: path}
 	if err := s.open(); err != nil {
 		return nil, err
 	}
@@ -58,6 +61,7 @@ type rotatingFileSink struct {
 	path string
 	rot  FileRotation
 	file *os.File
+	closed bool
 }
 
 func (s *rotatingFileSink) open() error {
@@ -79,6 +83,9 @@ func (s *rotatingFileSink) reopen() {
 func (s *rotatingFileSink) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return 0, os.ErrClosed
+	}
 	for range rotateReopenLimit {
 		if s.file == nil {
 			if err := s.open(); err != nil {
@@ -117,6 +124,10 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 	}
 	if !os.SameFile(info, current) {
 		return 0, true, nil
+	}
+	if s.rot.MaxBytes == 0 {
+		n, err = writeWholeOrRollback(s.file, p)
+		return n, false, err
 	}
 	// A file already at the limit (rotation was just enabled, or a writer
 	// stopped between its write and its rename) rotates before taking more.
@@ -173,6 +184,7 @@ func (s *rotatingFileSink) rotateLocked() error {
 func (s *rotatingFileSink) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	if s.file == nil {
 		return nil
 	}

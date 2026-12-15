@@ -4,6 +4,10 @@ package output
 
 import "errors"
 
+func newAppendSink(path string) (Sink, error) {
+	return openFileSink(path, true)
+}
+
 // NewFileSinkAppendRotating is unavailable off Unix: rotation renames the file
 // while other writers may hold it open, and its cross-process safety relies on
 // flock.
