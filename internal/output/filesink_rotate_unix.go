@@ -166,7 +166,10 @@ func (s *rotatingFileSink) rotateLocked() error {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	name := rotatedName(s.path, time.Now().UnixNano(), retained)
+	name, err := rotatedName(s.path, time.Now().UnixNano(), retained)
+	if err != nil {
+		return err
+	}
 	if err := os.Rename(s.path, name); err != nil {
 		return err
 	}

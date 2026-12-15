@@ -29,7 +29,7 @@ type rotatedFile struct {
 	seq  uint64
 }
 
-// rotatedFiles lists regular files named PATH.<digits>, oldest first. Other
+// rotatedFiles lists regular files named PATH.<19 digits>, oldest first. Other
 // same-prefix files, such as PATH.ship-state, are never rotation segments.
 func rotatedFiles(path string) ([]rotatedFile, error) {
 	dir, base := filepath.Dir(path), filepath.Base(path)+"."
@@ -40,7 +40,17 @@ func rotatedFiles(path string) ([]rotatedFile, error) {
 	var files []rotatedFile
 	for _, entry := range entries {
 		suffix, ok := strings.CutPrefix(entry.Name(), base)
-		if !ok || !entry.Type().IsRegular() || suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+		if !ok || len(suffix) != 19 || strings.Trim(suffix, "0123456789") != "" || entry.Type() != 0 {
+			continue
+		}
+		info, err := entry.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		seq, err := strconv.ParseUint(suffix, 10, 64)
@@ -60,18 +70,24 @@ func rotatedFiles(path string) ([]rotatedFile, error) {
 
 // rotatedName returns a fixed-width name ordered after every retained segment,
 // so name order matches rotation order even if the wall clock steps back.
-func rotatedName(path string, now int64, retained []rotatedFile) string {
+func rotatedName(path string, now int64, retained []rotatedFile) (string, error) {
 	seq := uint64(max(now, 0))
 	if n := len(retained); n > 0 && retained[n-1].seq >= seq {
 		seq = retained[n-1].seq + 1
 	}
-	for {
+	for range 64 {
+		if seq > 9_999_999_999_999_999_999 {
+			return "", fmt.Errorf("file sink: no remaining 19-digit suffix for %s", path)
+		}
 		name := fmt.Sprintf("%s.%019d", path, seq)
 		if _, err := os.Lstat(name); os.IsNotExist(err) {
-			return name
+			return name, nil
+		} else if err != nil {
+			return "", err
 		}
 		seq++
 	}
+	return "", fmt.Errorf("file sink: 64 consecutive rotation names occupied for %s", path)
 }
 
 // pruneRotated deletes all but the newest keep segments.
