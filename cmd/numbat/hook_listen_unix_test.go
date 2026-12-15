@@ -415,3 +415,27 @@ func TestHookListenPanicReleasesStateDB(t *testing.T) {
 		t.Errorf("state database not released after a recovered panic; stderr=%q", got)
 	}
 }
+
+func TestHookListenBindsOwnerOnlyUnderPermissiveUmask(t *testing.T) {
+	old := syscall.Umask(0)
+	t.Cleanup(func() { syscall.Umask(old) })
+	sock := listenSocketPath(t)
+	if err := os.Chmod(filepath.Dir(sock), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := listenHookSocket(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	info, err := os.Lstat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != hookSocketPerm {
+		t.Errorf("socket mode = %o, want %o", got, hookSocketPerm)
+	}
+	if got := syscall.Umask(0); got != 0 {
+		t.Errorf("umask after bind = %o, want the caller's 0", got)
+	}
+}

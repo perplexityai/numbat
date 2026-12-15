@@ -665,10 +665,16 @@ below.
                              exit-code denials.
 --listen PATH                with --stream, serve the same line protocol on
                              each connection to a Unix socket at PATH instead
-                             of stdin. Connections are served concurrently;
-                             payload handling is serialized. The socket is
-                             created with mode 0600, a stale socket at PATH
-                             is replaced, and any other file is refused.
+                             of stdin (Unix only; elsewhere it exits 1).
+                             Connections are served concurrently; payload
+                             handling is serialized. The socket is bound
+                             with mode 0600 under a temporarily tightened
+                             umask, so it is never reachable with a wider
+                             mode, and it is not chmodded by path afterward.
+                             Any local process running as the same user can
+                             connect; place PATH in a directory only that
+                             user can enter. A stale socket at PATH is
+                             replaced, and any other file is refused.
                              SIGINT or SIGTERM stops accepting, waits up to
                              8 seconds for in-flight exchanges, removes the
                              socket, and exits 0.

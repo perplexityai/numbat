@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -123,18 +125,18 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 }
 
 // listenHookSocket binds a Unix socket at path. A socket left by a dead
-// server is replaced; a live server or any other file type is refused.
+// server is replaced; a live server or any other file type is refused. The
+// process umask is tightened for the bind itself, so the socket is created
+// with hookSocketPerm and is never reachable with a wider mode.
 func listenHookSocket(path string) (*net.UnixListener, error) {
 	if err := removeHookSocket(path); err != nil {
 		return nil, err
 	}
+	old := syscall.Umask(0o777 &^ hookSocketPerm)
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	syscall.Umask(old)
 	if err != nil {
 		return nil, err
-	}
-	if err := os.Chmod(path, hookSocketPerm); err != nil {
-		_ = ln.Close()
-		return nil, fmt.Errorf("set mode on %s: %w", path, err)
 	}
 	return ln, nil
 }
