@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -692,6 +693,13 @@ func hookRulesStamp(dirs []string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		parents := map[string]bool{".": true}
+		for _, name := range paths {
+			for parent := path.Dir(name); !parents[parent]; parent = path.Dir(parent) {
+				parents[parent] = true
+				paths = append(paths, parent)
+			}
+		}
 		for _, name := range append(paths, ".") {
 			info, err := fs.Stat(files, name)
 			if err != nil {
@@ -701,8 +709,10 @@ func hookRulesStamp(dirs []string) (string, error) {
 			if time.Since(modified).Abs() < hookRulesSettle {
 				return "", fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
 			}
-			fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond())
-			if name == "." {
+			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
+				return "", err
+			}
+			if parents[name] {
 				continue
 			}
 			f, err := files.Open(name)
