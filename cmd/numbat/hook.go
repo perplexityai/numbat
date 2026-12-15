@@ -489,6 +489,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	var seqStore *sequence.Store
 	var stateDB *state.DB
 	var stateErr error
+	defer func() {
+		if stateDB != nil {
+			_ = stateDB.Close()
+		}
+	}()
 	if (opts.sel.findings || opts.enforce) && eng != nil {
 		if seqs := eng.SequenceRules(); len(seqs) > 0 {
 			stateDB, stateErr = openHookState(opts.stateDB)
@@ -564,7 +569,9 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	}
 	// Release the state lock before a potentially slow sink flush.
 	if stateDB != nil {
-		if closeErr := stateDB.Close(); closeErr != nil {
+		closeErr := stateDB.Close()
+		stateDB = nil
+		if closeErr != nil {
 			em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
 			stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
 		}

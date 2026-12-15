@@ -351,3 +351,67 @@ func TestHookStreamRejectsInvalidFlagsWithExitOne(t *testing.T) {
 		})
 	}
 }
+
+type findingPanicWriter struct {
+	syncBuffer
+	panicked bool
+}
+
+func (w *findingPanicWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	first := !w.panicked && bytes.Contains(p, []byte(`"record_type":"finding"`))
+	w.panicked = w.panicked || first
+	w.mu.Unlock()
+	if first {
+		panic("injected panic from finding write")
+	}
+	return w.syncBuffer.Write(p)
+}
+
+func TestHookListenPanicReleasesStateDB(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules")
+	if err := os.Mkdir(rules, streamDirMode); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{streamRuleFile: criticalEnforceRule, streamSecondRule: enforceEventCountChainRule} {
+		if err := os.WriteFile(filepath.Join(rules, name), []byte(body), streamFileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sock := listenSocketPath(t)
+	stderr := &findingPanicWriter{}
+	exit := make(chan int, 1)
+	go func() {
+		exit <- run([]string{
+			"hook", "tool_call", "--agent", "pi", "--rules-dir", rules, "--no-builtin-rules",
+			"--state-db", filepath.Join(dir, "state.db"), "--emit", "findings", "--stream", "--listen", sock,
+		}, strings.NewReader(""), &bytes.Buffer{}, stderr)
+	}()
+	deadline := time.Now().Add(listenWait)
+	for !strings.Contains(stderr.String(), "hook: listening on ") {
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not listen; stderr=%q", stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := &listenServer{t: t, sock: sock, exit: exit}
+	t.Cleanup(func() { s.stop() })
+
+	first := s.dial()
+	if _, err := first.Write([]byte(listenDenyPayload + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(first).ReadString('\n'); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "hook: recovered from panic") {
+		t.Fatalf("panic not injected; stderr=%q", stderr.String())
+	}
+	second := s.dial()
+	exchange(t, second, bufio.NewReader(second), listenDenyPayload)
+	if got := stderr.String(); strings.Contains(got, "state database unavailable") || !strings.Contains(got, `"record_type":"finding"`) {
+		t.Errorf("state database not released after a recovered panic; stderr=%q", got)
+	}
+}
