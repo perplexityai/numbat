@@ -321,7 +321,7 @@ func TestHookStreamUnreadableRule(t *testing.T) {
 		f.Close()
 		t.Skip("process can read a mode 000 file")
 	}
-	if _, err := hookRulesStamp(opts.ruleDirs); err == nil {
+	if _, err := hookRulesStamp(opts.ruleDirs, os.DirFS, nil); err == nil {
 		t.Error("stamp succeeded for an unreadable rule")
 	}
 	for range 2 {

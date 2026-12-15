@@ -647,20 +647,10 @@ func (opts hookOptions) engine() (*rule.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.engines == nil {
+	if opts.engines == nil || len(ruleDirs) == 0 {
 		return buildEngine(ruleDirs, opts.noBuiltin)
 	}
-	before, beforeErr := hookRulesStamp(ruleDirs)
-	if beforeErr == nil && opts.engines.eng != nil && before == opts.engines.stamp {
-		return opts.engines.eng, nil
-	}
-	eng, err := buildEngine(ruleDirs, opts.noBuiltin)
-	after, afterErr := hookRulesStamp(ruleDirs)
-	*opts.engines = hookEngineCache{}
-	if beforeErr == nil && afterErr == nil && before == after {
-		*opts.engines = hookEngineCache{stamp: after, eng: eng}
-	}
-	return eng, err
+	return opts.engines.load(ruleDirs, opts.noBuiltin, os.DirFS)
 }
 
 type hookEngineCache struct {
@@ -668,14 +658,51 @@ type hookEngineCache struct {
 	eng   *rule.Engine
 }
 
-func hookRulesStamp(dirs []string) (string, error) {
+func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(string) fs.FS) (*rule.Engine, error) {
+	if cache.eng != nil {
+		stamp, err := hookRulesStamp(dirs, dirFS, nil)
+		if err == nil && stamp == cache.stamp {
+			return cache.eng, nil
+		}
+		*cache = hookEngineCache{}
+		if err != nil {
+			return buildEngine(dirs, noBuiltin)
+		}
+	}
+	var operators []rule.Source
+	stamp, err := hookRulesStamp(dirs, dirFS, &operators)
+	if err != nil {
+		return buildEngine(dirs, noBuiltin)
+	}
+	var builtins []rule.Source
+	if !noBuiltin {
+		builtins, err = loadBuiltinRuleSources()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sources, err := overlayRuleSources(builtins, operators)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := compileEffectiveEngine(sources, noBuiltin)
+	if err == nil {
+		*cache = hookEngineCache{stamp: stamp, eng: eng}
+	}
+	return eng, err
+}
+
+func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.Source) (string, error) {
 	const maxRuleFileSize = 4 << 20
 	stamp := sha256.New()
-	for _, dir := range dirs {
-		files := os.DirFS(dir)
+	for dir := range slices.Values(dirs) {
+		files := dirFS(dir)
 		paths, err := rule.RuleFilePathsFS(files, ".")
 		if err != nil {
 			return "", err
+		}
+		if len(paths) == 0 {
+			return "", fmt.Errorf("rules dir %q: no YAML rule files found", dir)
 		}
 		parents := map[string]struct{}{".": {}}
 		for name := range slices.Values(paths) {
@@ -706,11 +733,20 @@ func hookRulesStamp(dirs []string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			n, readErr := io.Copy(stamp, io.LimitReader(f, maxRuleFileSize+1))
+			limited := &io.LimitedReader{R: f, N: maxRuleFileSize + 1}
+			var readErr error
+			if operators == nil {
+				_, readErr = io.Copy(stamp, limited)
+			} else {
+				var source rule.Source
+				source, readErr = rule.LoadSource(io.TeeReader(limited, stamp), name)
+				source.Path = filepath.Join(dir, name)
+				*operators = append(*operators, source)
+			}
 			if err := errors.Join(readErr, f.Close()); err != nil {
 				return "", err
 			}
-			if n > maxRuleFileSize || n != info.Size() {
+			if n := maxRuleFileSize + 1 - limited.N; n > maxRuleFileSize || n != info.Size() {
 				return "", fmt.Errorf("rules entry %q has unexpected size %d", name, n)
 			}
 		}
