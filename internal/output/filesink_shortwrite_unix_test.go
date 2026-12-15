@@ -7,18 +7,39 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 )
 
+const shortWriteChildEnv = "NUMBAT_TEST_SHORT_WRITE_CHILD"
+
 func TestFileSinkRollsBackShortWrite(t *testing.T) {
 	for name, open := range map[string]func(string) (Sink, error){
 		"append":   NewFileSinkAppend,
 		"truncate": NewFileSink,
 	} {
-		t.Run(name, func(t *testing.T) { testFileSinkRollsBackShortWrite(t, open) })
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv(shortWriteChildEnv) != "" {
+				testFileSinkRollsBackShortWrite(t, open)
+				return
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(exe, "-test.run=^TestFileSinkRollsBackShortWrite$/^"+name+"$", "-test.v")
+			cmd.Env = append(os.Environ(), shortWriteChildEnv+"=1")
+			out, err := cmd.CombinedOutput()
+			if bytes.Contains(out, []byte("--- SKIP")) {
+				t.Skipf("%s", out)
+			}
+			if err != nil || !bytes.Contains(out, []byte("--- PASS")) {
+				t.Fatalf("child run: %v\n%s", err, out)
+			}
+		})
 	}
 }
 
