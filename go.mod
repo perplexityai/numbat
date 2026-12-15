@@ -1,6 +1,6 @@
 module github.com/perplexityai/numbat
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/google/cel-go v0.31.0
