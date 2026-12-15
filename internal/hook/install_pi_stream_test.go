@@ -20,7 +20,8 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 	tests := []struct {
 		name, bin, want, log, skip string
 		batches                    [][]string
-		shutdown                   bool
+		shutdown                   string
+		deadlineMS                 int
 	}{
 		{name: "deny blocks", batches: [][]string{{"deny"}}, want: "block", log: "start\n"},
 		{name: "allow passes", batches: [][]string{{"allow"}}, want: "allow", log: "start\n"},
@@ -31,9 +32,12 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "closed stdin allows", skip: "bun", batches: [][]string{{"close"}, {"allow"}}, want: "allow allow", log: "start\n"},
 		{name: "oversized reply line allows", batches: [][]string{{"huge"}}, want: "allow", log: "start\n"},
 		{name: "oversized partial reply restarts", batches: [][]string{{"flood"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
+		{name: "sync stdin write throw stops stream and restarts", batches: [][]string{{"allow"}, {"throw"}, {"deny"}}, want: "allow allow block", log: "start\nstart\n"},
 		{name: "missing binary allows", bin: "missing", batches: [][]string{{"deny"}}, want: "allow"},
 		{name: "tool result uses its own stream and never blocks", batches: [][]string{{"result"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
-		{name: "session shutdown kills stub", batches: [][]string{{"allow"}}, shutdown: true, want: "allow SIGKILL", log: "start\n"},
+		{name: "session shutdown ends stdin for clean exit", batches: [][]string{{"allow"}}, shutdown: "pre-tool", want: "allow 0", log: "start\n"},
+		{name: "session shutdown lets in-flight tool result finish", shutdown: "inflight-result", want: "allow 0", log: "start\nflushed\n"},
+		{name: "session shutdown falls back to SIGKILL when stub ignores EOF", batches: [][]string{{"hang"}}, shutdown: "pre-tool", deadlineMS: 100, want: "allow deadline SIGKILL", log: "start\n"},
 	}
 	for _, name := range []string{"node", "bun"} {
 		host, err := exec.LookPath(name)
@@ -49,6 +53,9 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				source := strings.Replace(piPluginSourceWithArgs(filepath.Join(dir, cmp.Or(tt.bin, "numbat")), nil, true), "export default function (pi)", "function install(pi)", 1)
+				if tt.deadlineMS > 0 {
+					source = strings.Replace(source, "const NUMBAT_DEADLINE_MS = 9000;", fmt.Sprintf("const NUMBAT_DEADLINE_MS = %d;", tt.deadlineMS), 1)
+				}
 				path := filepath.Join(dir, "plugin.mjs")
 				if err := os.WriteFile(path, []byte(source+piStreamHarness), 0o600); err != nil {
 					t.Fatal(err)
@@ -57,7 +64,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := exec.Command(host, path, string(batches), fmt.Sprint(tt.shutdown)).CombinedOutput()
+				out, err := exec.Command(host, path, string(batches), tt.shutdown).CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s harness: %v\n%s", name, err, out)
 				}
@@ -79,12 +86,25 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 const piStreamStub = `#!%s
 const fs = require("node:fs");
 if (!process.argv.includes("--stream")) process.exit(1);
-fs.appendFileSync(%q, "start\n");
+const logPath = %q;
+fs.appendFileSync(logPath, "start\n");
 const deny = '{"block":true,"reason":"r"}\n';
 const replies = { deny, result: deny, allow: "{}\n", extra: "{}\n" + deny, huge: deny.replace(':"r"', ':"' + "r".repeat(1 << 20) + '"'), flood: "x".repeat(2 << 20) };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const command = JSON.parse(line).tool_input.command;
   if (command === "exit") process.exit(0);
+  if (command === "hang") {
+    setInterval(() => {}, 1 << 30);
+    process.stdout.write("{}\n");
+    return;
+  }
+  if (command === "flush") {
+    setTimeout(() => {
+      fs.appendFileSync(logPath, "flushed\n");
+      process.stdout.write("{}\n");
+    }, 50);
+    return;
+  }
   if (command === "close") {
     process.stdin.destroy();
     fs.closeSync(0);
@@ -99,19 +119,38 @@ forward = () => {};
 const handlers = new Map();
 install({ on(name, handler) { handlers.set(name, handler); } });
 const ctx = { cwd: "/w", sessionManager: { getSessionId() { return "s1"; } } };
-const call = (command) => handlers.get(command === "result" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+const call = (command) => {
+  if (command === "throw") {
+    const stdin = streams["pre-tool"].child.stdin;
+    const orig = stdin.write.bind(stdin);
+    stdin.write = (...args) => {
+      stdin.write = orig;
+      throw new Error("sync write failure");
+    };
+  }
+  return handlers.get(command === "result" || command === "flush" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+};
 const results = [];
 const realSetTimeout = setTimeout;
 globalThis.setTimeout = (fn, ms) => realSetTimeout(() => {
   results.push("deadline");
   fn();
 }, ms);
-for (const batch of JSON.parse(process.argv[2])) {
+for (const batch of JSON.parse(process.argv[2]) ?? []) {
   for (const result of await Promise.all(batch.map(call))) results.push(result?.block === true ? "block" : "allow");
 }
-if (process.argv[3] === "true") {
-  const child = streams["pre-tool"]?.child;
-  const exited = new Promise((resolve) => (child ? child.once("exit", (_, signal) => resolve(signal)).ref() : resolve("none")));
+const shutdown = process.argv[3];
+if (shutdown === "inflight-result") {
+  const inflight = call("flush");
+  const child = streams["post-tool"]?.child;
+  const exited = new Promise((resolve) => (child ? child.once("exit", (code, signal) => resolve(signal ?? String(code))).ref() : resolve("none")));
+  await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+  const result = await inflight;
+  results.push(result?.block === true ? "block" : "allow");
+  results.push(await exited);
+} else if (shutdown) {
+  const child = streams[shutdown]?.child;
+  const exited = new Promise((resolve) => (child ? child.once("exit", (code, signal) => resolve(signal ?? String(code))).ref() : resolve("none")));
   await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
   results.push(await exited);
 }

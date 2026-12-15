@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -48,6 +49,7 @@ type sinkConfig struct {
 	defaultMode   string
 	file          string
 	httpURL       string
+	httpClient    *http.Client
 	httpBatch     int
 	httpMaxBuffer int
 	httpTimeout   time.Duration
@@ -189,6 +191,7 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 		auth.TimestampHeader = cfg.httpTSHeader
 		httpSink, err = output.NewHTTPSink(output.HTTPConfig{
 			URL:            cfg.httpURL,
+			HTTPClient:     cfg.httpClient,
 			Auth:           auth,
 			Timeout:        cfg.httpTimeout,
 			BatchSize:      cfg.httpBatch,

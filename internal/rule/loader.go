@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -122,31 +123,14 @@ func IsRuleTestFile(path string) bool {
 	return strings.HasSuffix(base, "_tests")
 }
 
-// LoadSourcesFS loads every *.yaml / *.yml rule file under dir in fsys, sorted
-// by path for deterministic ordering. It is the shared entry point for both
-// embedded built-in files and operator-supplied rule directories.
+// LoadSourcesFS loads every rule file RuleFilePathsFS lists under dir in fsys,
+// in that order. It is the shared entry point for both embedded built-in files
+// and operator-supplied rule directories.
 func LoadSourcesFS(fsys fs.FS, dir string) ([]Source, error) {
-	var paths []string
-	walkErr := fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if IsRuleTestFile(p) {
-			return nil
-		}
-		switch strings.ToLower(filepath.Ext(p)) {
-		case ".yaml", ".yml":
-			paths = append(paths, p)
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return nil, fmt.Errorf("walk rules %q: %w", dir, walkErr)
+	paths, err := RuleFilePathsFS(fsys, dir)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(paths)
 
 	sources := make([]Source, 0, len(paths))
 	for _, p := range paths {
@@ -163,4 +147,87 @@ func LoadSourcesFS(fsys fs.FS, dir string) ([]Source, error) {
 		sources = append(sources, source)
 	}
 	return sources, nil
+}
+
+// ConfigMapDataDir is the name of the symlink a Kubernetes ConfigMap or Secret
+// volume points at its current revision directory.
+const ConfigMapDataDir = "..data"
+
+// RuleFilePathsFS returns the fsys paths of the *.yaml and *.yml rule files
+// under dir, excluding companion test files, sorted lexically. Directories
+// below the walk root whose names start with "." are skipped. When dir holds a
+// ConfigMapDataDir symlink to a directory inside dir, as a Kubernetes
+// ConfigMap or Secret volume does, only the tree under dir/..data is walked so
+// each projected file, flat or nested, is listed once under that prefix. A
+// ..data symlink whose target is absolute, leaves dir, or is not a directory
+// is an error.
+func RuleFilePathsFS(fsys fs.FS, dir string) ([]string, error) {
+	return ruleTreePaths(fsys, dir, func(p string) bool { return !IsRuleTestFile(p) })
+}
+
+// RuleTestFilePathsFS returns the fsys paths of the companion test files under
+// dir, sorted lexically, walking the same tree RuleFilePathsFS walks.
+func RuleTestFilePathsFS(fsys fs.FS, dir string) ([]string, error) {
+	return ruleTreePaths(fsys, dir, IsRuleTestFile)
+}
+
+func ruleTreePaths(fsys fs.FS, dir string, keep func(string) bool) ([]string, error) {
+	root, err := ruleTreeRoot(fsys, dir)
+	if err != nil {
+		return nil, fmt.Errorf("walk rules %q: %w", dir, err)
+	}
+	var paths []string
+	walkErr := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		switch strings.ToLower(path.Ext(p)) {
+		case ".yaml", ".yml":
+			if keep(p) {
+				paths = append(paths, p)
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, fmt.Errorf("walk rules %q: %w", dir, walkErr)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func ruleTreeRoot(fsys fs.FS, dir string) (string, error) {
+	data := path.Join(dir, ConfigMapDataDir)
+	info, err := fs.Lstat(fsys, data)
+	if errors.Is(err, fs.ErrNotExist) {
+		return dir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Type() != fs.ModeSymlink {
+		return dir, nil
+	}
+	target, err := fs.ReadLink(fsys, data)
+	if err != nil {
+		return "", err
+	}
+	revision := path.Clean(filepath.ToSlash(target))
+	if path.IsAbs(target) || filepath.IsAbs(target) || revision == "." || !fs.ValidPath(revision) {
+		return "", fmt.Errorf("%s -> %q resolves outside the rules directory", ConfigMapDataDir, target)
+	}
+	revInfo, err := fs.Lstat(fsys, path.Join(dir, revision))
+	if err != nil {
+		return "", fmt.Errorf("%s -> %q: %w", ConfigMapDataDir, target, err)
+	}
+	if !revInfo.IsDir() {
+		return "", fmt.Errorf("%s -> %q is not a directory", ConfigMapDataDir, target)
+	}
+	return data, nil
 }
