@@ -22,13 +22,31 @@ import (
 // operator controls.
 const hookSocketPerm = 0o600
 
-// hookListenGrace bounds how long shutdown waits for in-flight exchanges after
-// SIGINT or SIGTERM. It covers the five-second hook HTTP timeout with margin
-// while staying inside common container termination grace periods.
-const hookListenGrace = 8 * time.Second
+// hookListenGrace bounds how long shutdown takes after SIGINT or SIGTERM,
+// including the final diagnostic. It covers the five-second hook HTTP timeout
+// with margin while staying inside common container termination grace periods.
+var hookListenGrace = 8 * time.Second
+
+// hookListenLogWait is the part of hookListenGrace reserved for the shutdown
+// diagnostic, so a stalled stderr cannot hold the process past the grace.
+var hookListenLogWait = 250 * time.Millisecond
 
 // hookListenProbe bounds the liveness probe of an existing socket at PATH.
 const hookListenProbe = 200 * time.Millisecond
+
+// hookListenMaxConns caps concurrently served connections. Evaluation is
+// serialized, so more peers only add queued memory; a connection over the cap
+// is closed at accept.
+const hookListenMaxConns = 16
+
+// The --listen connection deadlines: a peer may stay idle between payloads
+// for hookListenIdle, must deliver a started payload line within
+// hookListenFrame, and must accept its response within hookListenWrite.
+var (
+	hookListenIdle  = 10 * time.Minute
+	hookListenFrame = 10 * time.Second
+	hookListenWrite = 10 * time.Second
+)
 
 // listen serves the --stream protocol on every connection accepted at path
 // until SIGINT or SIGTERM. Rule evaluation is serialized: the engine cache is
@@ -43,6 +61,8 @@ func (opts hookOptions) listen(path string, stderr io.Writer) int {
 
 func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.Writer) int {
 	stderr = &lockedWriter{w: stderr}
+	grace, logWait := hookListenGrace, hookListenLogWait
+	idle, frame, write := hookListenIdle, hookListenFrame, hookListenWrite
 	path, err := expandHookPath(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: --listen: %v\n", err)
@@ -60,10 +80,10 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 		mu       sync.Mutex
 		conns    = map[net.Conn]struct{}{}
 		wg       sync.WaitGroup
+		slots    = make(chan struct{}, hookListenMaxConns)
 	)
 	go func() {
 		<-ctx.Done()
-		// Closing the listener also unlinks the socket file.
 		_ = ln.Close()
 	}()
 	for {
@@ -78,6 +98,12 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 			}
 			break
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		mu.Lock()
 		conns[conn] = struct{}{}
 		mu.Unlock()
@@ -89,19 +115,26 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 				delete(conns, conn)
 				mu.Unlock()
 				_ = conn.Close()
+				<-slots
 			}()
-			_ = opts.serveStream(conn, conn, stderr, &evaluate)
+			_ = opts.serveStream(conn, conn, stderr, &streamPeer{
+				evaluate: &evaluate,
+				done:     ctx.Done(),
+				conn:     conn,
+				idle:     idle,
+				frame:    frame,
+				write:    write,
+			})
 		}()
 	}
 
-	// Stop reading new payloads; an exchange already being evaluated still
-	// writes its response before its connection sees EOF.
-	deadline := time.Now().Add(hookListenGrace)
+	deadline := time.Now().Add(grace - logWait)
 	mu.Lock()
 	for conn := range conns {
 		if uc, ok := conn.(*net.UnixConn); ok {
 			_ = uc.CloseRead()
 		}
+		_ = conn.SetReadDeadline(time.Now())
 		_ = conn.SetWriteDeadline(deadline)
 	}
 	mu.Unlock()
@@ -118,7 +151,15 @@ func (opts hookOptions) serveListen(ctx context.Context, path string, stderr io.
 			_ = conn.Close()
 		}
 		mu.Unlock()
-		fmt.Fprintf(stderr, "hook: closed connections still busy after %s\n", hookListenGrace)
+		logged := make(chan struct{})
+		go func() {
+			fmt.Fprintf(stderr, "hook: closed connections still busy after %s\n", grace)
+			close(logged)
+		}()
+		select {
+		case <-logged:
+		case <-time.After(logWait):
+		}
 	}
 	return 0
 }

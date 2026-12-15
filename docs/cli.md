@@ -676,10 +676,18 @@ below.
                              user can enter. A socket at PATH is replaced
                              only when connecting to it is refused; a live,
                              busy, or unreachable socket and any other file
-                             are refused.
-                             SIGINT or SIGTERM stops accepting, waits up to
-                             8 seconds for in-flight exchanges, removes the
-                             socket, and exits 0.
+                             are refused. At most 16 connections are
+                             served at once; another is closed on accept. A
+                             connection is closed after 10 minutes idle
+                             between payloads, when a started payload line
+                             does not arrive within 10 seconds, or when its
+                             response is not read within 10 seconds.
+                             SIGINT or SIGTERM stops accepting, removes the
+                             socket, lets an exchange already being
+                             evaluated write its response, evaluates no
+                             further payloads (their callers see the
+                             connection close without a response), and exits
+                             0 within 8 seconds.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;

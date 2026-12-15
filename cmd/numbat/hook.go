@@ -252,32 +252,102 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	return opts.serveStream(stdin, stdout, stderr, nil)
 }
 
+// streamPeer carries the limits a --listen connection applies to serveStream.
+// A zero duration leaves that deadline unset.
+type streamPeer struct {
+	evaluate *sync.Mutex
+	done     <-chan struct{}
+	conn     interface {
+		SetReadDeadline(time.Time) error
+		SetWriteDeadline(time.Time) error
+	}
+	idle  time.Duration
+	frame time.Duration
+	write time.Duration
+}
+
+func (p *streamPeer) stopped() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *streamPeer) readDeadline(d time.Duration) {
+	if d > 0 {
+		_ = p.conn.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
 // serveStream answers each newline-terminated payload from r with exactly one
 // response line on w, in order, until r reaches EOF. It serves both stdin and
-// each --listen connection. evaluate, when non-nil, serializes only payload
-// handling; reads and writes stay outside it so one slow peer cannot stall
+// each --listen connection. A frame is buffered only as far as it arrives, up
+// to maxHookStdin+1 bytes. peer, when non-nil, serializes payload handling
+// under peer.evaluate, applies its idle, frame and write deadlines, and stops
+// before reading or evaluating another payload once peer.done is closed. Reads
+// and writes stay outside the evaluation lock so one slow peer cannot stall
 // another connection's I/O.
-func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, evaluate *sync.Mutex) int {
-	frames := bufio.NewReaderSize(r, maxHookStdin+1)
+func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, peer *streamPeer) int {
+	frames := bufio.NewReader(r)
+	var frame []byte
 	oversized := false
 	for {
-		frame, err := frames.ReadSlice('\n')
+		if peer != nil && !oversized {
+			if peer.stopped() {
+				return 0
+			}
+			peer.readDeadline(peer.idle)
+			if _, err := frames.Peek(1); err != nil {
+				if err == io.EOF || errors.Is(err, os.ErrDeadlineExceeded) || peer.stopped() {
+					return 0
+				}
+				fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+				return 1
+			}
+			peer.readDeadline(peer.frame)
+		}
+		frame = frame[:0]
+		var err error
+		for {
+			var chunk []byte
+			chunk, err = frames.ReadSlice('\n')
+			if !oversized {
+				frame = append(frame, chunk[:min(len(chunk), maxHookStdin+1-len(frame))]...)
+			}
+			if err != bufio.ErrBufferFull || len(frame) > maxHookStdin {
+				break
+			}
+		}
 		if err == io.EOF && len(frame) == 0 {
 			return 0
 		}
 		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+			if peer != nil && peer.stopped() {
+				return 0
+			}
 			fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
 			return 1
 		}
 		if !oversized {
 			var response bytes.Buffer
-			code := func() int {
-				if evaluate != nil {
-					evaluate.Lock()
-					defer evaluate.Unlock()
+			code, evaluated := func() (int, bool) {
+				if peer != nil {
+					peer.evaluate.Lock()
+					defer peer.evaluate.Unlock()
+					if peer.stopped() {
+						return 0, false
+					}
 				}
-				return opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+				return opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr), true
 			}()
+			if !evaluated {
+				return 0
+			}
+			if peer != nil && peer.write > 0 {
+				_ = peer.conn.SetWriteDeadline(time.Now().Add(peer.write))
+			}
 			if _, err := w.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
@@ -287,8 +357,14 @@ func (opts hookOptions) serveStream(r io.Reader, w, stderr io.Writer, evaluate *
 			}
 		}
 		oversized = err == bufio.ErrBufferFull
+		if cap(frame) > hookStreamRetain {
+			frame = nil
+		}
 	}
 }
+
+// hookStreamRetain is the largest frame buffer kept between payloads.
+const hookStreamRetain = 64 << 10
 
 func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code int) {
 	// At most one control response may reach stdout; Kiro's successful response

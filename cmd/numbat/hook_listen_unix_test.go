@@ -5,14 +5,19 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/perplexityai/numbat/internal/hook"
 )
 
 const (
@@ -27,7 +32,7 @@ type listenServer struct {
 	sock    string
 	records string
 	args    []string
-	stderr  *syncBuffer
+	stderr  interface{ String() string }
 	exit    chan int
 }
 
@@ -91,9 +96,19 @@ func listenSocketPath(t *testing.T) string {
 func startListen(t *testing.T, sock string) *listenServer {
 	t.Helper()
 	args, records := listenArgs(t)
-	s := &listenServer{t: t, sock: sock, records: records, args: args, stderr: &syncBuffer{}, exit: make(chan int, 1)}
+	return startListenWith(t, sock, args, records, &syncBuffer{})
+}
+
+type listenStderr interface {
+	io.Writer
+	String() string
+}
+
+func startListenWith(t *testing.T, sock string, args []string, records string, stderr listenStderr) *listenServer {
+	t.Helper()
+	s := &listenServer{t: t, sock: sock, records: records, args: args, stderr: stderr, exit: make(chan int, 1)}
 	go func() {
-		s.exit <- run(append(append([]string(nil), args...), "--stream", "--listen", sock), strings.NewReader(""), &bytes.Buffer{}, s.stderr)
+		s.exit <- run(append(append([]string(nil), args...), "--stream", "--listen", sock), strings.NewReader(""), &bytes.Buffer{}, stderr)
 	}()
 	deadline := time.Now().Add(listenWait)
 	for !strings.Contains(s.stderr.String(), "hook: listening on ") {
@@ -380,24 +395,11 @@ func TestHookListenPanicReleasesStateDB(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sock := listenSocketPath(t)
 	stderr := &findingPanicWriter{}
-	exit := make(chan int, 1)
-	go func() {
-		exit <- run([]string{
-			"hook", "tool_call", "--agent", "pi", "--rules-dir", rules, "--no-builtin-rules",
-			"--state-db", filepath.Join(dir, "state.db"), "--emit", "findings", "--stream", "--listen", sock,
-		}, strings.NewReader(""), &bytes.Buffer{}, stderr)
-	}()
-	deadline := time.Now().Add(listenWait)
-	for !strings.Contains(stderr.String(), "hook: listening on ") {
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not listen; stderr=%q", stderr.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	s := &listenServer{t: t, sock: sock, exit: exit}
-	t.Cleanup(func() { s.stop() })
+	s := startListenWith(t, listenSocketPath(t), []string{
+		"hook", "tool_call", "--agent", "pi", "--rules-dir", rules, "--no-builtin-rules",
+		"--state-db", filepath.Join(dir, "state.db"), "--emit", "findings",
+	}, "", stderr)
 
 	first := s.dial()
 	if _, err := first.Write([]byte(listenDenyPayload + "\n")); err != nil {
@@ -474,5 +476,162 @@ func TestHookListenKeepsSocketItCannotProbe(t *testing.T) {
 	}
 	if info, err := os.Lstat(sock); err != nil || info.Mode().Perm() != 0 {
 		t.Errorf("live socket replaced: %v", err)
+	}
+}
+
+func setListenDuration(t *testing.T, v *time.Duration, d time.Duration) {
+	t.Helper()
+	old := *v
+	*v = d
+	t.Cleanup(func() { *v = old })
+}
+
+func expectClosed(t *testing.T, conn net.Conn, within time.Duration) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(within)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("connection still open after %s: n=%d err=%v", within, n, err)
+	}
+}
+
+func TestHookListenCapsConnections(t *testing.T) {
+	s := startListen(t, listenSocketPath(t))
+	held := make([]net.Conn, hookListenMaxConns)
+	for i := range held {
+		held[i] = s.dial()
+		if got := exchange(t, held[i], bufio.NewReader(held[i]), listenAllowPayload); got != "{}\n" {
+			t.Fatalf("response %d = %q", i, got)
+		}
+	}
+	expectClosed(t, s.dial(), listenPrompt)
+	_ = held[0].Close()
+	deadline := time.Now().Add(listenWait)
+	for {
+		conn := s.dial()
+		if _, err := conn.Write([]byte(listenAllowPayload + "\n")); err == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(listenPrompt))
+			if line, err := bufio.NewReader(conn).ReadString('\n'); err == nil {
+				if line != "{}\n" {
+					t.Errorf("response after a slot freed = %q", line)
+				}
+				break
+			}
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("no connection served after a slot freed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestHookListenClosesIdleAndStalledPeers(t *testing.T) {
+	setListenDuration(t, &hookListenIdle, 200*time.Millisecond)
+	setListenDuration(t, &hookListenFrame, 200*time.Millisecond)
+	s := startListen(t, listenSocketPath(t))
+	idle := s.dial()
+	r := bufio.NewReader(idle)
+	if got := exchange(t, idle, r, listenAllowPayload); got != "{}\n" {
+		t.Fatalf("response = %q", got)
+	}
+	expectClosed(t, idle, listenPrompt)
+	stalled := s.dial()
+	if _, err := stalled.Write([]byte(`{"session_id":`)); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, stalled, listenPrompt)
+	conn := s.dial()
+	if got := exchange(t, conn, bufio.NewReader(conn), listenDenyPayload); !strings.HasPrefix(got, `{"block":true,`) {
+		t.Errorf("response after closing stalled peers = %q", got)
+	}
+}
+
+func TestHookListenIdlePeersDoNotReserveFrameBuffers(t *testing.T) {
+	s := startListen(t, listenSocketPath(t))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range hookListenMaxConns {
+		s.dial()
+	}
+	time.Sleep(200 * time.Millisecond)
+	runtime.ReadMemStats(&after)
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > maxHookStdin {
+		t.Errorf("%d idle peers allocated %d bytes, want at most %d", hookListenMaxConns, grew, maxHookStdin)
+	}
+}
+
+func TestHookStreamStopsQueuedPayloadsAtShutdown(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	lc, err := hook.ResolveLifecycle("pi", "tool_call")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := hookOptions{event: "tool_call", lifecycle: lc, agent: "pi", sourceAgent: "pi", noBuiltin: true}
+	server, client := net.Pipe()
+	defer client.Close()
+	var evaluate sync.Mutex
+	done := make(chan struct{})
+	evaluate.Lock()
+	exit := make(chan int, 1)
+	go func() {
+		defer server.Close()
+		exit <- opts.serveStream(server, server, io.Discard, &streamPeer{evaluate: &evaluate, done: done, conn: server})
+	}()
+	go func() { _, _ = client.Write([]byte(listenDenyPayload + "\n" + listenAllowPayload + "\n")) }()
+	time.Sleep(100 * time.Millisecond)
+	close(done)
+	evaluate.Unlock()
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	case <-time.After(listenWait):
+		t.Fatal("serveStream did not stop")
+	}
+	if got, _ := io.ReadAll(client); len(got) != 0 {
+		t.Errorf("responses after shutdown = %q, want none", got)
+	}
+}
+
+type stallingWriter struct {
+	syncBuffer
+	release chan struct{}
+}
+
+func (w *stallingWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"record_type"`)) {
+		<-w.release
+	}
+	return w.syncBuffer.Write(p)
+}
+
+func TestHookListenShutdownBoundedByStalledStderr(t *testing.T) {
+	setListenDuration(t, &hookListenGrace, time.Second)
+	setListenDuration(t, &hookListenLogWait, 100*time.Millisecond)
+	args, _ := listenArgs(t)
+	monitor := []string{}
+	for _, a := range args {
+		if a != "--enforce" {
+			monitor = append(monitor, a)
+		}
+	}
+	monitor = monitor[:len(monitor)-4]
+	stderr := &stallingWriter{release: make(chan struct{})}
+	defer close(stderr.release)
+	s := startListenWith(t, listenSocketPath(t), monitor, "", stderr)
+	conn := s.dial()
+	if _, err := conn.Write([]byte(listenDenyPayload + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	if code := s.stop(); code != 0 {
+		t.Errorf("exit = %d, want 0", code)
+	}
+	if elapsed := time.Since(start); elapsed > hookListenGrace+listenPrompt {
+		t.Errorf("shutdown took %s with stderr stalled, want about %s", elapsed, hookListenGrace)
 	}
 }
