@@ -739,3 +739,207 @@ func TestShipUnreadableSiblingDoesNotStallActiveFileAtOffsetZero(t *testing.T) {
 		})
 	}
 }
+
+func TestShipUnreadableSiblingOnReplacedActiveFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores 0000 file permissions")
+	}
+
+	t.Run("unrelated blocker skips and delivers", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		inputPath := filepath.Join(dir, "records.ndjson")
+		statePath := inputPath + ".ship-state"
+
+		firstLine := `{"record_type":"event","event_id":"first-1"}`
+		if err := os.WriteFile(inputPath, []byte(firstLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := newFlakySink()
+		sink.healthy.Store(true)
+		defer sink.srv.Close()
+		factory := newSinkFactory(sink.srv.URL)
+
+		cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Rename(inputPath, filepath.Join(dir, "outside-prefix.ndjson")); err != nil {
+			t.Fatal(err)
+		}
+		secondLine := `{"record_type":"event","event_id":"second-1"}`
+		if err := os.WriteFile(inputPath, []byte(secondLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		blocker := filepath.Join(dir, "records.ndjson.blocker")
+		if err := os.WriteFile(blocker, []byte("not-records\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blocker, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(blocker, 0o600) })
+
+		if _, err := drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err != nil {
+			t.Fatalf("drainAvailable stalled on unrelated unreadable sibling: %v", err)
+		}
+
+		var got []string
+		for line := range slices.Values(sink.deliveredLines()) {
+			got = append(got, string(line))
+		}
+		want := []string{firstLine, secondLine}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+		}
+	})
+
+	t.Run("unreadable native segment pauses until readable", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		inputPath := filepath.Join(dir, "records.ndjson")
+		statePath := inputPath + ".ship-state"
+
+		firstLine := `{"record_type":"event","event_id":"first-1"}`
+		if err := os.WriteFile(inputPath, []byte(firstLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := newFlakySink()
+		sink.healthy.Store(true)
+		defer sink.srv.Close()
+		factory := newSinkFactory(sink.srv.URL)
+
+		cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Rename(inputPath, filepath.Join(dir, "outside-prefix.ndjson")); err != nil {
+			t.Fatal(err)
+		}
+		nativeSeg := filepath.Join(dir, "records.ndjson.1700000000000000001")
+		segLine := `{"record_type":"event","event_id":"native-seg-1"}`
+		if err := os.WriteFile(nativeSeg, []byte(segLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(nativeSeg, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(nativeSeg, 0o600) })
+
+		secondLine := `{"record_type":"event","event_id":"second-1"}`
+		if err := os.WriteFile(inputPath, []byte(secondLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err == nil {
+			t.Fatalf("expected error while native segment is unreadable, delivered %v", sink.deliveredLines())
+		}
+		if got := len(sink.deliveredLines()); got != 1 {
+			t.Fatalf("delivered %d lines while native segment unreadable, want 1", got)
+		}
+
+		if err := os.Chmod(nativeSeg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			if cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var got []string
+		for line := range slices.Values(sink.deliveredLines()) {
+			got = append(got, string(line))
+		}
+		want := []string{firstLine, segLine, secondLine}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+		}
+	})
+
+	t.Run("renamed checkpointed file unreadable pauses until readable", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		inputPath := filepath.Join(dir, "records.ndjson")
+		statePath := inputPath + ".ship-state"
+
+		firstLine := `{"record_type":"event","event_id":"first-1"}`
+		if err := os.WriteFile(inputPath, []byte(firstLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := newFlakySink()
+		sink.healthy.Store(true)
+		defer sink.srv.Close()
+		factory := newSinkFactory(sink.srv.URL)
+
+		cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tailLine := `{"record_type":"event","event_id":"tail-1"}`
+		f, err := os.OpenFile(inputPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(tailLine + "\n"); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		rotated := filepath.Join(dir, "records.ndjson.1")
+		if err := os.Rename(inputPath, rotated); err != nil {
+			t.Fatal(err)
+		}
+		chmodShipTestFile(t, rotated, 0o000)
+		restoreShipTestFileMode(t, rotated)
+
+		secondLine := `{"record_type":"event","event_id":"second-1"}`
+		if err := os.WriteFile(inputPath, []byte(secondLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err == nil {
+			t.Fatalf("expected error while renamed checkpointed file is unreadable, delivered %v", sink.deliveredLines())
+		}
+		if got := len(sink.deliveredLines()); got != 1 {
+			t.Fatalf("delivered %d lines while renamed checkpointed file unreadable, want 1", got)
+		}
+
+		chmodShipTestFile(t, rotated, 0o600)
+		for range 4 {
+			if cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var got []string
+		for line := range slices.Values(sink.deliveredLines()) {
+			got = append(got, string(line))
+		}
+		want := []string{firstLine, tailLine, secondLine}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+		}
+	})
+}
+
+func chmodShipTestFile(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restoreShipTestFileMode(t *testing.T, path string) {
+	t.Helper()
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+}

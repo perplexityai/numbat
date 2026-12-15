@@ -736,19 +736,25 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 			continue
 		}
 		if err != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateID, err := shipFileIdentity(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateDrainedID, err := shipDrainedFileID(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		if containsShipFileID(checkpoint.DrainedFileIDs, candidateDrainedID) {
@@ -758,7 +764,9 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 		contentMatches, err := shipCheckpointContentMatches(candidate, checkpoint)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		identityMatches := checkpoint.FileID != "" && candidateID != "" && checkpoint.FileID == candidateID
@@ -779,6 +787,17 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 		return fallback, fallbackID, nil
 	}
 	return nil, "", candidateErr
+}
+
+func rotatedCandidateMustNotSkip(base, candidatePath, checkpointFileID string) bool {
+	if _, hasNative := parseNativeRotatedSeq(base, filepath.Base(candidatePath)); hasNative {
+		return true
+	}
+	if checkpointFileID == "" {
+		return false
+	}
+	pathID, err := shipPathIdentity(candidatePath)
+	return err == nil && pathID != "" && pathID == checkpointFileID
 }
 
 type rotatedShipCandidate struct {
