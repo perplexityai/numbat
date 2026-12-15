@@ -693,8 +693,8 @@ func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(str
 }
 
 func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.Source) (string, error) {
-	const maxRuleFileSize = 4 << 20
 	stamp := sha256.New()
+	reader := hookRuleReader{stamp: stamp, decode: operators != nil}
 	for dir := range slices.Values(dirs) {
 		files := dirFS(dir)
 		paths, err := rule.RuleFilePathsFS(files, ".")
@@ -729,29 +729,44 @@ func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.S
 			if _, ok := parents[name]; ok {
 				continue
 			}
-			f, err := files.Open(name)
+			source, err := reader.read(files, name, info.Size())
 			if err != nil {
 				return "", err
 			}
-			limited := &io.LimitedReader{R: f, N: maxRuleFileSize + 1}
-			var readErr error
-			if operators == nil {
-				_, readErr = io.Copy(stamp, limited)
-			} else {
-				var source rule.Source
-				source, readErr = rule.LoadSource(io.TeeReader(limited, stamp), name)
+			if operators != nil {
 				source.Path = filepath.Join(dir, name)
 				*operators = append(*operators, source)
-			}
-			if err := errors.Join(readErr, f.Close()); err != nil {
-				return "", err
-			}
-			if n := maxRuleFileSize + 1 - limited.N; n > maxRuleFileSize || n != info.Size() {
-				return "", fmt.Errorf("rules entry %q has unexpected size %d", name, n)
 			}
 		}
 	}
 	return string(stamp.Sum(nil)), nil
+}
+
+type hookRuleReader struct {
+	stamp  io.Writer
+	decode bool
+}
+
+func (r hookRuleReader) read(files fs.FS, name string, size int64) (rule.Source, error) {
+	const maxRuleFileSize = 4 << 20
+	f, err := files.Open(name)
+	if err != nil {
+		return rule.Source{}, err
+	}
+	limited := &io.LimitedReader{R: f, N: maxRuleFileSize + 1}
+	var source rule.Source
+	if r.decode {
+		source, err = rule.LoadSource(io.TeeReader(limited, r.stamp), name)
+	} else {
+		_, err = io.Copy(r.stamp, limited)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return rule.Source{}, err
+	}
+	if n := maxRuleFileSize + 1 - limited.N; n > maxRuleFileSize || n != size {
+		return rule.Source{}, fmt.Errorf("rules entry %q has unexpected size %d", name, n)
+	}
+	return source, nil
 }
 
 func expandHookRuleDirs(dirs []string) (multiFlag, error) {
