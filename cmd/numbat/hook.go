@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -215,7 +216,7 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		if !ok {
 			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		}
-		opts.httpClient = &http.Client{Transport: transport.Clone()}
+		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
 	}
 	if _, err := opts.engine(); err != nil {
 		if opts.enforce {
@@ -676,14 +677,17 @@ func hookRulesStamp(dirs []string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		parents := map[string]bool{".": true}
-		for _, name := range paths {
-			for parent := path.Dir(name); !parents[parent]; parent = path.Dir(parent) {
-				parents[parent] = true
+		parents := map[string]struct{}{".": {}}
+		for name := range slices.Values(paths) {
+			for parent := path.Dir(name); ; parent = path.Dir(parent) {
+				if _, seen := parents[parent]; seen {
+					break
+				}
+				parents[parent] = struct{}{}
 				paths = append(paths, parent)
 			}
 		}
-		for _, name := range append(paths, ".") {
+		for name := range slices.Values(append(paths, ".")) {
 			info, err := fs.Stat(files, name)
 			if err != nil {
 				return "", err
@@ -695,7 +699,7 @@ func hookRulesStamp(dirs []string) (string, error) {
 			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
 				return "", err
 			}
-			if parents[name] {
+			if _, ok := parents[name]; ok {
 				continue
 			}
 			f, err := files.Open(name)
