@@ -635,12 +635,15 @@ below.
 --stream                     handle each stdin line as one EVENT payload and
                              write one response line per input line, in
                              order, as separate invocations would. Payloads
-                             are single-line JSON. Compiled rules are reused
-                             until a rule file under a --rules-dir changes
-                             content, mode, size, or modification time.
-                             A rule file changed in
-                             the last two seconds, or a path that cannot be
-                             read, recompiles them for every payload. A
+                             are single-line JSON. In monitor mode, one-shot
+                             invocations write passthrough before observation.
+                             A stream buffers it until hook processing and
+                             sink delivery finish for that payload.
+                             Compiled rules are reused until a rule file under
+                             a --rules-dir changes content, mode, size, or
+                             modification time. If a rule file changed in the
+                             last two seconds or a path cannot be read,
+                             numbat recompiles the rules for every payload. A
                              caller that abandons a response must restart
                              the process. Unavailable for agents with
                              exit-code denials.
