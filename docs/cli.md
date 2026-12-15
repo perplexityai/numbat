@@ -579,10 +579,14 @@ backoff with jitter. `ship` runs until SIGINT or SIGTERM; an in-flight request
 is bounded by `--http-timeout`. During adaptive delivery, a successful in-flight
 request is checkpointed before shutdown, and no further split request starts
 after cancellation is observed. After the signal, `ship` makes one final pass
-over the rotated backlog and the active file for up to 20 seconds, so records
-written since the last poll are delivered before it exits; a request still in
-flight at that deadline is not checkpointed and is sent again on the next
-start. A second SIGINT or SIGTERM terminates `ship` at once.
+over the rotated backlog and the active file, so records written since the last
+poll are delivered before it exits. Everything after the first signal, including
+a request already in flight, shares one 20-second deadline, which fits a
+30-second termination grace whatever `--http-timeout` is. At that deadline the
+request still in flight is canceled, its batch is not checkpointed and is sent
+again on the next start, and `ship` exits only after that pass has stopped, so
+it writes no state or diagnostics after releasing the state lock. A second
+SIGINT or SIGTERM terminates `ship` at once.
 
 ## hook
 

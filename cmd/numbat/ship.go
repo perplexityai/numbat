@@ -27,16 +27,13 @@ import (
 )
 
 const (
-	defaultShipPoll   = 2 * time.Second
-	maxShipRetryDelay = time.Minute
-	// shipFinalDrainTimeout bounds the last pass after a shutdown signal,
-	// leaving margin inside the common 30-second container termination grace.
-	shipFinalDrainTimeout = 20 * time.Second
-	maxShipBatchBytes     = 4 << 20
-	maxShipRecordBytes    = 64 << 20
-	shipHTTPBufferBytes   = maxShipBatchBytes + maxShipRecordBytes
-	shipStateVersion      = 1
-	shipGuardBytes        = 4 << 10
+	defaultShipPoll     = 2 * time.Second
+	maxShipRetryDelay   = time.Minute
+	maxShipBatchBytes   = 4 << 20
+	maxShipRecordBytes  = 64 << 20
+	shipHTTPBufferBytes = maxShipBatchBytes + maxShipRecordBytes
+	shipStateVersion    = 1
+	shipGuardBytes      = 4 << 10
 	// maxShipDrainedFileIDs bounds each list of segment IDs kept in state.
 	maxShipDrainedFileIDs = 1024
 )
@@ -98,7 +95,7 @@ type shipSource struct {
 	reset        bool
 }
 
-type shipSinkFactory func() (output.Sink, error)
+type shipSinkFactory func(context.Context) (output.Sink, error)
 
 func runShip(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
@@ -171,7 +168,7 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 
 	// The input batch is already assembled, so let Close perform the only POST.
 	// A line needs at least one byte, making this threshold unreachable here.
-	factory := func() (output.Sink, error) {
+	factory := func(ctx context.Context) (output.Sink, error) {
 		return buildSink(sinkConfig{
 			modes:         []string{outputModeHTTP},
 			defaultMode:   outputModeHTTP,
@@ -185,9 +182,10 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 			allowInsecure: *httpAllowInsecure,
 			gzip:          *httpGzip,
 			httpFlagsSet:  httpFlagsSet,
+			httpContext:   ctx,
 		}, stdout)
 	}
-	if s, err := factory(); err != nil {
+	if s, err := factory(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "ship: %v\n", err)
 		fs.Usage()
 		return 2
@@ -224,12 +222,17 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 		fmt.Fprintf(stderr, "ship: %s; replaying retained records\n", cursor.resetReason)
 		cursor.resetReason = ""
 	}
+	shutdown, cancel := shipShutdownContext(ctx, shipFinalDrainTimeout)
+	defer cancel()
+	requests := func(context.Context) (output.Sink, error) {
+		return factory(shutdown)
+	}
 	stalled := false
 	failures := 0
 	for {
-		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, requests, stderr)
 		if ctx.Err() != nil {
-			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
+			return finishShip(shutdown, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
 		}
 		switch {
 		case err != nil && !stalled:
@@ -250,40 +253,62 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return finishShip(inputPath, statePath, cursor, maxBatchBytes, factory, shipFinalDrainTimeout, stderr)
+			return finishShip(shutdown, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
 		case <-timer.C:
 		}
+	}
+}
+
+// shipFinalDrainTimeout bounds everything ship does after the first shutdown
+// signal, including a request already in flight, leaving margin inside the
+// common 30-second container termination grace.
+var shipFinalDrainTimeout = 20 * time.Second
+
+// shipShutdownDeadline is the cancellation cause of a shipShutdownContext.
+type shipShutdownDeadline time.Duration
+
+func (d shipShutdownDeadline) Error() string {
+	return fmt.Sprintf("shutdown deadline %s after the signal", time.Duration(d))
+}
+
+// shipShutdownContext returns a context for HTTP requests that is canceled
+// timeout after signaled is done, so a request in flight at the signal and the
+// final drain share one bound.
+func shipShutdownContext(signaled context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	stopAfter := context.AfterFunc(signaled, func() {
+		timer := time.AfterFunc(timeout, func() { cancel(shipShutdownDeadline(timeout)) })
+		context.AfterFunc(ctx, func() { timer.Stop() })
+	})
+	return ctx, func() {
+		stopAfter()
+		cancel(context.Canceled)
 	}
 }
 
 // finishShip drains what is available once more after a shutdown signal, so
 // records written since the last poll are not left on storage that may not
 // outlive the process. It repeats passes while they make progress, because a
-// rotated segment is only left after a second pass confirms its end, and
-// returns at the deadline even if a request is still in flight; that batch is
-// not checkpointed and is sent again on the next start.
-func finishShip(inputPath, statePath string, cursor shipCursor, maxBatchBytes int64, factory shipSinkFactory, timeout time.Duration, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		for {
-			before := cursor
-			next, err := drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
-			if err != nil || ctx.Err() != nil || !shipCursorMoved(before, next) {
-				done <- err
-				return
-			}
-			cursor = next
+// rotated segment is only left after a second pass confirms its end. Requests
+// run under ctx, the shutdown context shared with any request in flight at the
+// signal; when it ends, the in-flight request is canceled and finishShip
+// returns only after that pass stopped, so no checkpoint or diagnostic is
+// written after it returns. The canceled batch is sent again on the next start.
+func finishShip(ctx context.Context, inputPath, statePath string, cursor shipCursor, maxBatchBytes int64, factory shipSinkFactory, stderr io.Writer) int {
+	var err error
+	for ctx.Err() == nil {
+		before := cursor
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
+		if err != nil || !shipCursorMoved(before, cursor) {
+			break
 		}
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			fmt.Fprintf(stderr, "ship: final drain: %v; undelivered records remain in %s\n", err, inputPath)
-		}
-	case <-ctx.Done():
-		fmt.Fprintf(stderr, "ship: final drain stopped after %s; undelivered records remain in %s\n", timeout, inputPath)
+	}
+	var deadline shipShutdownDeadline
+	switch {
+	case errors.As(context.Cause(ctx), &deadline):
+		fmt.Fprintf(stderr, "ship: final drain stopped at the %v; undelivered records remain in %s\n", deadline, inputPath)
+	case err != nil:
+		fmt.Fprintf(stderr, "ship: final drain: %v; undelivered records remain in %s\n", err, inputPath)
 	}
 	return 0
 }
@@ -847,8 +872,8 @@ func nextRotatedShipFileIDAfter(activePath string, drained []string, current rot
 	return "", candidateErr
 }
 
-func shipBatch(factory shipSinkFactory, blob []byte) error {
-	sink, err := factory()
+func shipBatch(ctx context.Context, factory shipSinkFactory, blob []byte) error {
+	sink, err := factory(ctx)
 	if err != nil {
 		return fmt.Errorf("build sink: %w", err)
 	}
@@ -866,7 +891,7 @@ func shipBatchAdaptive(ctx context.Context, factory shipSinkFactory, blob []byte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := shipBatch(factory, blob)
+	err := shipBatch(ctx, factory, blob)
 	if err == nil {
 		return acknowledge(blob, false)
 	}

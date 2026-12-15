@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,41 +371,120 @@ func TestShipDrainsBeforeExitOnShutdown(t *testing.T) {
 	}
 }
 
-// The final drain is bounded: a request that hangs past the deadline does not
-// hold ship open, and its batch is left unacknowledged for the next start.
+// The final drain is bounded: a request that hangs past the deadline is
+// canceled, finishShip returns only after its pass stopped, and nothing is
+// checkpointed or logged after it returns.
 func TestShipFinalDrainStopsAtDeadline(t *testing.T) {
 	dir := t.TempDir()
 	inputPath := filepath.Join(dir, "records.ndjson")
 	statePath := inputPath + ".ship-state"
-	size := writeSpool(t, inputPath, "late", 3)
+	writeSpool(t, inputPath, "late", 3)
 	release := make(chan struct{})
+	canceled := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		<-release
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			canceled <- struct{}{}
+		}
 	}))
 	defer srv.Close()
+	signaled, signal := context.WithCancel(context.Background())
+	signal()
+	shutdown, cancel := shipShutdownContext(signaled, 100*time.Millisecond)
+	defer cancel()
 	start := time.Now()
 	var stderr bytes.Buffer
-	if code := finishShip(inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), 100*time.Millisecond, &stderr); code != 0 {
+	if code := finishShip(shutdown, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), &stderr); code != 0 {
 		t.Fatalf("finishShip returned %d", code)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("finishShip took %s, want it to stop at the deadline", elapsed)
 	}
-	if !strings.Contains(stderr.String(), "final drain stopped after 100ms") {
-		t.Fatalf("stderr = %q, want the deadline reported", stderr.String())
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the in-flight request was not canceled at the deadline")
+	}
+	logged := stderr.String()
+	if !strings.Contains(logged, "final drain stopped at the shutdown deadline 100ms after the signal") {
+		t.Fatalf("stderr = %q, want the deadline reported", logged)
+	}
+	before, err := os.ReadFile(statePath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	close(release)
+	time.Sleep(200 * time.Millisecond)
+	after, err := os.ReadFile(statePath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("state changed after finishShip returned:\nbefore %s\nafter  %s", before, after)
 	}
 	if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset != 0 {
 		t.Fatalf("checkpoint offset = %d after the deadline, want the hung batch unacknowledged", cursor.checkpoint.Offset)
 	}
-	close(release)
-	// Let the abandoned pass finish before the temporary directory is removed.
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset == size {
-			return
-		}
+	if stderr.String() != logged {
+		t.Fatalf("stderr written after finishShip returned: %q", strings.TrimPrefix(stderr.String(), logged))
 	}
-	t.Fatalf("abandoned pass never acknowledged the released batch")
+}
+
+// A request in flight at the shutdown signal shares the final drain's single
+// deadline instead of running to --http-timeout before a fresh budget starts.
+func TestShipShutdownSharesOneDeadline(t *testing.T) {
+	old := shipFinalDrainTimeout
+	shipFinalDrainTimeout = 300 * time.Millisecond
+	defer func() { shipFinalDrainTimeout = old }()
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+	writeSpool(t, inputPath, "stalled", 3)
+	started := make(chan struct{}, 8)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, signal := context.WithCancel(context.Background())
+	defer signal()
+	var stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(srv.URL), &stderr)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no request reached the endpoint")
+	}
+	start := time.Now()
+	signal()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("runShipLoop returned %d", code)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("runShipLoop still running 4s after the signal; the 5s --http-timeout is not bounded by the shutdown deadline")
+	}
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("shutdown took %s, want about the 300ms deadline", elapsed)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want the in-flight request kept, not resent", got)
+	}
+	if !strings.Contains(stderr.String(), "final drain stopped at the shutdown deadline 300ms after the signal") {
+		t.Fatalf("stderr = %q, want the deadline reported", stderr.String())
+	}
+	if cursor, err := readShipCursor(statePath, testShipDestination); err == nil && cursor.checkpoint.Offset != 0 {
+		t.Fatalf("checkpoint offset = %d, want the canceled batch unacknowledged", cursor.checkpoint.Offset)
+	}
 }
 
 func TestShipDrainedFileIDsCapSurvivesRestart(t *testing.T) {

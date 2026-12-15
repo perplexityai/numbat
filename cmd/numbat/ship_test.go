@@ -112,7 +112,7 @@ func appendRaw(t *testing.T, path string, data []byte) {
 }
 
 func newSinkFactory(url string) shipSinkFactory {
-	return func() (output.Sink, error) {
+	return func(ctx context.Context) (output.Sink, error) {
 		return buildSink(sinkConfig{
 			modes:         []string{outputModeHTTP},
 			defaultMode:   outputModeHTTP,
@@ -121,6 +121,7 @@ func newSinkFactory(url string) shipSinkFactory {
 			httpMaxBuffer: shipHTTPBufferBytes,
 			httpTimeout:   5 * time.Second,
 			httpAuth:      output.AuthNone,
+			httpContext:   ctx,
 		}, io.Discard)
 	}
 }
@@ -366,7 +367,11 @@ func TestShipStopsBetweenSplitRequests(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), io.Discard)
+	factory := newSinkFactory(srv.URL)
+	requests := func(context.Context) (output.Sink, error) {
+		return factory(context.Background())
+	}
+	cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, requests, io.Discard)
 	if !errors.Is(err, context.Canceled) || attempts.Load() != 2 {
 		t.Fatalf("requests=%d err=%v, want cancellation after the first split request", attempts.Load(), err)
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -72,6 +73,8 @@ type sinkConfig struct {
 	fileKeep     int
 	fileFlagsSet []string
 	rotationLog  io.Writer
+	// httpContext, when non-nil, is attached to every HTTP request.
+	httpContext context.Context
 }
 
 // Rotation flags shared by the long-running append writers.
@@ -193,6 +196,7 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 			UserAgent:      model.ToolName + "/" + version.String(),
 			AllowInsecure:  cfg.allowInsecure,
 			Gzip:           cfg.gzip,
+			Context:        cfg.httpContext,
 		})
 		if err != nil {
 			return nil, err

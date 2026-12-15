@@ -3,6 +3,7 @@ package output
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -258,6 +259,41 @@ func TestHTTPSinkRetriesAfterEndpointRecovers(t *testing.T) {
 	}
 	if stats := sink.Stats(); stats.RecordsSent != 4 {
 		t.Fatalf("records sent = %d, want 4 after recovery", stats.RecordsSent)
+	}
+}
+
+func TestHTTPSinkContextCancelsInFlightPost(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := NewHTTPSink(HTTPConfig{URL: srv.URL, Timeout: time.Minute, Context: ctx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write([]byte("{\"a\":1}\n")); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-started
+		cancel()
+	}()
+	start := time.Now()
+	err = s.Close()
+	if err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("Close err = %v, want the canceled request reported", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Close took %s, want the canceled context to stop the POST", elapsed)
 	}
 }
 
