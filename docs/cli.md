@@ -636,8 +636,9 @@ below.
                              write one response line per input line, in
                              order, as separate invocations would. Payloads
                              are single-line JSON. Compiled rules are reused
-                             until a file under a --rules-dir changes mode,
-                             size, or modification time; a file changed in
+                             until a rule file under a --rules-dir changes
+                             content, mode, size, or modification time.
+                             A rule file changed in
                              the last two seconds, or a path that cannot be
                              read, recompiles them for every payload. A
                              caller that abandons a response must restart

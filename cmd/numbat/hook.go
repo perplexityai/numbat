@@ -655,30 +655,56 @@ type hookEngineCache struct {
 	eng   *rule.Engine
 }
 
+func hookRulePaths(files fs.FS, dir string) ([]string, error) {
+	var paths []string
+	err := fs.WalkDir(files, dir, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && !rule.IsRuleTestFile(name) {
+			switch strings.ToLower(filepath.Ext(name)) {
+			case ".yaml", ".yml":
+				paths = append(paths, name)
+			}
+		}
+		return nil
+	})
+	return paths, err
+}
+
 func hookRulesStamp(dirs []string) (string, error) {
+	const maxRuleFileSize = 4 << 20
 	stamp := sha256.New()
 	for _, dir := range dirs {
 		files := os.DirFS(dir)
-		err := fs.WalkDir(files, ".", func(name string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && name != "." && strings.HasPrefix(d.Name(), ".") {
-				return fs.SkipDir
-			}
+		paths, err := hookRulePaths(files, ".")
+		if err != nil {
+			return "", err
+		}
+		for _, name := range append(paths, ".") {
 			info, err := fs.Stat(files, name)
 			if err != nil {
-				return err
+				return "", err
 			}
 			modified := info.ModTime()
 			if time.Since(modified).Abs() < hookRulesSettle {
-				return fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
+				return "", fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
 			}
-			_, err = fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond())
-			return err
-		})
-		if err != nil {
-			return "", err
+			fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond())
+			if name == "." {
+				continue
+			}
+			f, err := files.Open(name)
+			if err != nil {
+				return "", err
+			}
+			n, readErr := io.Copy(stamp, io.LimitReader(f, maxRuleFileSize+1))
+			if err := errors.Join(readErr, f.Close()); err != nil {
+				return "", err
+			}
+			if n > maxRuleFileSize || n != info.Size() {
+				return "", fmt.Errorf("rules entry %q has unexpected size %d", name, n)
+			}
 		}
 	}
 	return string(stamp.Sum(nil)), nil
