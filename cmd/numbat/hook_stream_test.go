@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/perplexityai/numbat/internal/hook"
+	"github.com/perplexityai/numbat/internal/rule"
 )
 
 const (
@@ -327,6 +328,76 @@ func TestHookStreamUnreadableRule(t *testing.T) {
 		if _, err := opts.engine(); err == nil || opts.engines.eng != nil {
 			t.Fatal("expected an uncached rule load failure")
 		}
+	}
+}
+
+func TestHookStreamStampCoversLoadedRules(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	dir := t.TempDir()
+	when := time.Now().Add(-streamRuleAge)
+	revisions := map[string]string{"..first": criticalEnforceRule, "..second": streamQuietRule}
+	for revision, body := range revisions {
+		team := filepath.Join(dir, revision, "team")
+		if err := os.MkdirAll(team, streamDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(team, streamRuleFile), []byte(body), streamFileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hidden := filepath.Join(dir, "..first", ".git")
+	if err := os.Mkdir(hidden, streamDirMode); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(dir, rule.ConfigMapDataDir)
+	if err := os.Symlink("..first", data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(rule.ConfigMapDataDir, "team"), filepath.Join(dir, "team")); err != nil {
+		t.Fatal(err)
+	}
+	age := func() {
+		t.Helper()
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.Type()&os.ModeSymlink != 0 {
+				return err
+			}
+			return os.Chtimes(path, when, when)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	age()
+
+	opts := hookOptions{ruleDirs: multiFlag{dir}, noBuiltin: true, engines: &hookEngineCache{}}
+	first, err := opts.engine()
+	if err != nil || opts.engines.eng != first {
+		t.Fatalf("expected a cached engine for the nested projection, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, streamRuleFile), []byte(streamBrokenRule), streamFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if reused, err := opts.engine(); err != nil || reused != first {
+		t.Errorf("a file under a hidden directory replaced the cached engine: %v", err)
+	}
+
+	next := filepath.Join(dir, "..next")
+	if err := os.Symlink("..second", next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, data); err != nil {
+		t.Fatal(err)
+	}
+	age()
+	second, err := opts.engine()
+	if err != nil || second == first {
+		t.Fatalf("a new projection revision kept the cached engine: %v", err)
+	}
+	if opts.engines.eng != second {
+		t.Error("the engine for the new revision was not cached")
 	}
 }
 

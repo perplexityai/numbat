@@ -667,29 +667,12 @@ type hookEngineCache struct {
 	eng   *rule.Engine
 }
 
-func hookRulePaths(files fs.FS, dir string) ([]string, error) {
-	var paths []string
-	err := fs.WalkDir(files, dir, func(name string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() && !rule.IsRuleTestFile(name) {
-			switch strings.ToLower(filepath.Ext(name)) {
-			case ".yaml", ".yml":
-				paths = append(paths, name)
-			}
-		}
-		return nil
-	})
-	return paths, err
-}
-
 func hookRulesStamp(dirs []string) (string, error) {
 	const maxRuleFileSize = 4 << 20
 	stamp := sha256.New()
 	for _, dir := range dirs {
 		files := os.DirFS(dir)
-		paths, err := hookRulePaths(files, ".")
+		paths, err := rule.RuleFilePathsFS(files, ".")
 		if err != nil {
 			return "", err
 		}
