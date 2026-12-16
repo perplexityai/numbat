@@ -1038,3 +1038,72 @@ func TestShipMixedFleetFarFuturePlantDoesNotSkip20DigitSegments(t *testing.T) {
 		}
 	}
 }
+
+func TestShipLowSuffixCopyDoesNotReplayDrainedBacklog(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+
+	var lines []string
+	var firstSeg string
+	for i := range 4 {
+		p := fmt.Sprintf("%s.%019d", inputPath, uint64(1750000000000000000+i))
+		if i == 0 {
+			firstSeg = p
+		}
+		line := fmt.Sprintf(`{"record_type":"event","event_id":"backlog-%d"}`, i)
+		lines = append(lines, line)
+		if err := os.WriteFile(p, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(inputPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := newFlakySink()
+	sink.healthy.Store(true)
+	defer sink.srv.Close()
+	factory := newSinkFactory(sink.srv.URL)
+
+	cursor := newTestShipCursor()
+	for range 12 {
+		var err error
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(sink.deliveredLines()); got != len(lines) {
+		t.Fatalf("initial delivered = %d, want %d", got, len(lines))
+	}
+	if cursor.checkpoint.Offset != 0 || cursor.checkpoint.PassedFileIDs == nil {
+		t.Fatalf("checkpoint = %+v, want active file at offset 0 with PassedFileIDs set", cursor.checkpoint)
+	}
+
+	data, err := os.ReadFile(firstSeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := fmt.Sprintf("%s.%019d", inputPath, uint64(1700000000000000000))
+	if err := os.WriteFile(planted, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 8 {
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var got []string
+	for line := range slices.Values(sink.deliveredLines()) {
+		got = append(got, string(line))
+	}
+	want := append(append([]string(nil), lines...), lines[0])
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("delivered:\ngot  %v\nwant %v", got, want)
+	}
+}

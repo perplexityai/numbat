@@ -492,7 +492,7 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 					cursor.checkpoint.Offset+batch.n,
 					batch.guard,
 				)
-				cursor.checkpoint.DrainedFileIDs = append([]string(nil), drained...)
+				cursor.checkpoint.DrainedFileIDs = keepRotatedDrainedIDs(batch.rotated, drained)
 				cursor.pending = true
 				if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
 					return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
@@ -508,7 +508,8 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 						nativeSeq: batch.nativeSeq,
 						hasNative: batch.hasNative,
 					}
-					nextID, err := nextRotatedShipFileIDAfter(inputPath, drained, current)
+					known := append(append([]string(nil), drained...), cursor.checkpoint.PassedFileIDs...)
+					nextID, err := nextRotatedShipFileIDAfter(inputPath, known, current)
 					if err != nil {
 						return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
 					}
@@ -516,8 +517,8 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 						cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)
 					} else {
 						cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, nextID, 0, nil)
-						cursor.checkpoint.DrainedFileIDs = drained
 					}
+					cursor.checkpoint.DrainedFileIDs = drained
 					if err := markShipSegmentsPassed(inputPath, &cursor.checkpoint, nextID == ""); err != nil {
 						return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
 					}
@@ -548,7 +549,7 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 				cursor.checkpoint.Offset+int64(len(delivered)),
 				delivered,
 			)
-			cursor.checkpoint.DrainedFileIDs = append([]string(nil), drained...)
+			cursor.checkpoint.DrainedFileIDs = keepRotatedDrainedIDs(batch.rotated, drained)
 			cursor.pending = true
 			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
 				return fmt.Errorf("persist state %s: %w", statePath, err)
@@ -560,6 +561,13 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 			return cursor, err
 		}
 	}
+}
+
+func keepRotatedDrainedIDs(rotated bool, drained []string) []string {
+	if !rotated {
+		return nil
+	}
+	return append([]string(nil), drained...)
 }
 
 // readShipBatch returns complete NDJSON lines after the checkpoint. File
