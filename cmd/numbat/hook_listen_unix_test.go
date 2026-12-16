@@ -736,3 +736,39 @@ func TestHookListenShutdownBoundedByStalledStderr(t *testing.T) {
 		t.Errorf("shutdown took %s with stderr stalled, want about %s", elapsed, grace)
 	}
 }
+
+type diagnosticStallWriter struct {
+	syncBuffer
+	release chan struct{}
+}
+
+func (w *diagnosticStallWriter) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("hook: read stream")) {
+		<-w.release
+	}
+	return w.syncBuffer.Write(p)
+}
+
+func TestHookListenStalledStderrDoesNotHoldSlots(t *testing.T) {
+	stderr := &diagnosticStallWriter{release: make(chan struct{})}
+	defer close(stderr.release)
+	s := startListenOptions(t, listenOptions(t, true), hookListener{
+		path: listenSocketPath(t), frame: 100 * time.Millisecond,
+	}, stderr)
+	for range 5 {
+		held := make([]net.Conn, 16)
+		for i := range held {
+			held[i] = s.dial()
+			if _, err := held[i].Write([]byte(`{"session_id":`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for conn := range slices.Values(held) {
+			expectClosed(t, conn, listenPrompt)
+		}
+	}
+	conn := s.dial()
+	if got := exchange(t, conn, bufio.NewReader(conn), listenDenyPayload); !strings.HasPrefix(got, `{"block":true,`) {
+		t.Errorf("response after stalled diagnostics = %q", got)
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,8 @@ const hookListenLogWait = 250 * time.Millisecond
 const hookListenProbe = 200 * time.Millisecond
 
 const hookListenMaxConns = 16
+
+const hookListenLogQueue = 64
 
 const (
 	hookListenIdle  = 10 * time.Minute
@@ -103,6 +106,13 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 		return 1
 	}
 	fmt.Fprintf(stderr, "hook: listening on %s\n", path)
+	records := stderr
+	diag := &listenLog{entries: make(chan listenLogEntry, hookListenLogQueue)}
+	stop := make(chan struct{})
+	defer close(stop)
+	go diag.run(records, stop)
+	stderr = diag
+	l.stderr = diag
 
 	var (
 		evaluate sync.Mutex
@@ -133,7 +143,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 				active.remove(conn)
 				_ = conn.Close()
 			}()
-			_ = opts.serveStream(streamIO{r: conn, w: conn, stderr: stderr, peer: &streamPeer{
+			_ = opts.serveStream(streamIO{r: conn, w: conn, stderr: records, diag: diag, peer: &streamPeer{
 				evaluate: &evaluate,
 				done:     ctx.Done(),
 				conn:     conn,
@@ -146,7 +156,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 	}
 	removeErr := removeOwnSocket(path, bound)
 	if err := errors.Join(removeErr, active.drain(l.grace, l.logWait)); err != nil {
-		l.logBounded(fmt.Sprintf("hook: %v\n", err))
+		diag.logBounded(fmt.Sprintf("hook: %v\n", err), l.logWait)
 	}
 	return 0
 }
@@ -252,16 +262,46 @@ func (l hookListener) admit(conn net.Conn, active *listenConns) bool {
 	return ok
 }
 
-func (l hookListener) logBounded(msg string) {
-	stderr := l.stderr
-	logDone := make(chan struct{})
-	go func() {
-		fmt.Fprint(stderr, msg)
-		close(logDone)
-	}()
+type listenLog struct {
+	entries chan listenLogEntry
+}
+
+type listenLogEntry struct {
+	line    []byte
+	written chan struct{}
+}
+
+func (q *listenLog) Write(p []byte) (int, error) {
 	select {
-	case <-logDone:
-	case <-time.After(l.logWait):
+	case q.entries <- listenLogEntry{line: bytes.Clone(p), written: make(chan struct{})}:
+	default:
+	}
+	return len(p), nil
+}
+
+func (q *listenLog) run(w io.Writer, stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case e := <-q.entries:
+			fmt.Fprintf(w, "%s", e.line)
+			close(e.written)
+		}
+	}
+}
+
+func (q *listenLog) logBounded(msg string, wait time.Duration) {
+	timeout := time.After(wait)
+	e := listenLogEntry{line: []byte(msg), written: make(chan struct{})}
+	select {
+	case q.entries <- e:
+	case <-timeout:
+		return
+	}
+	select {
+	case <-e.written:
+	case <-timeout:
 	}
 }
 

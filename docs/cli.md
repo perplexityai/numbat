@@ -1032,6 +1032,7 @@ above document additional scan and timeline conditions.
   load or compile at startup, a failed payload read or response write, an agent
   with exit-code denials, and, after answering, a payload whose handling
   panicked.
-  With `--listen`, a read, write, or panic ends only that connection; the
-  server returns `1` for `--listen` without `--stream`, startup rule failures,
+  With `--listen`, a read, write, or panic ends only that connection, and a
+  connection's read or write diagnostic is dropped rather than waited for
+  while stderr is not being read; the server returns `1` for `--listen` without `--stream`, startup rule failures,
   or a socket it cannot bind, and `0` after a signal-driven shutdown.

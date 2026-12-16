@@ -352,9 +352,17 @@ type streamIO struct {
 	r        io.Reader
 	w        io.Writer
 	stderr   io.Writer
+	diag     io.Writer
 	peer     *streamPeer
 	maxFrame int
 	retain   int
+}
+
+func (s streamIO) diagnostics() io.Writer {
+	if s.diag != nil {
+		return s.diag
+	}
+	return s.stderr
 }
 
 type streamFrames struct {
@@ -394,7 +402,7 @@ func (s streamIO) readFailure(err error, n int) (int, bool) {
 	case s.peer.stopped():
 		return 0, false
 	}
-	stderr := s.stderr
+	stderr := s.diagnostics()
 	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
 	return 1, false
 }
@@ -428,7 +436,7 @@ func (opts hookOptions) answerFrame(s streamIO, in *streamFrames) (int, bool) {
 		_, err = s.w.Write(response.Bytes())
 	}
 	if err != nil {
-		stderr := s.stderr
+		stderr := s.diagnostics()
 		fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 		return 1, false
 	}
@@ -442,7 +450,7 @@ func (opts hookOptions) serveStream(s streamIO) int {
 		retain:   cmp.Or(s.retain, hookStreamRetain),
 	}
 	for {
-		if code, ok := s.peer.awaitFrame(in, s.stderr); !ok {
+		if code, ok := s.peer.awaitFrame(in, s.diagnostics()); !ok {
 			return code
 		}
 		err := in.next()
