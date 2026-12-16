@@ -645,6 +645,8 @@ Companion tests for sequence rules list the ordered events inside one case.
 Pass `--rules-dir DIR` more than once to load multiple operator directories.
 numbat walks each directory recursively in path order and skips companion test
 files and directories whose names start with `.`, such as `.git` and `.github`.
+A file reached through more than one `--rules-dir`, such as `DIR` and
+`DIR/team`, loads once; two different files with the same ID fail the load.
 
 A Kubernetes ConfigMap or Secret volume stores its files in a hidden revision
 directory, points a `..data` symlink at it, and links each projected key from

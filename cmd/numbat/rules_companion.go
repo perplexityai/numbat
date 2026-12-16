@@ -120,13 +120,19 @@ func runCompanionRuleTests(rulesDirs []string, eng *rule.Engine) (int, error) {
 
 func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 	var paths []string
+	byBase := map[string][]string{}
 	for _, dir := range rulesDirs {
 		names, err := rule.RuleTestFilePathsFS(os.DirFS(dir), ".")
 		if err != nil {
 			return nil, fmt.Errorf("find rule tests %q: %w", dir, err)
 		}
 		for name := range slices.Values(names) {
-			paths = append(paths, filepath.Join(dir, filepath.FromSlash(name)))
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if slices.ContainsFunc(byBase[filepath.Base(path)], func(prev string) bool { return sameFile(prev, path) }) {
+				continue
+			}
+			byBase[filepath.Base(path)] = append(byBase[filepath.Base(path)], path)
+			paths = append(paths, path)
 		}
 	}
 	sort.Strings(paths)
