@@ -64,7 +64,7 @@ switch (mode) {
     break;
   }
   case "timeout":
-    setTimeout(() => process.stdout.write("{}"), 1000);
+    setTimeout(() => process.stdout.write("{}"), 5000);
     break;
   default:
     process.stdout.write("OBSERVATION_STDOUT:" + lifecycle + "\n");
@@ -78,7 +78,7 @@ switch (mode) {
 	enforcedSource := strings.Replace(
 		openClawPluginSource(fakePath, []string{"--output=stdout"}, true),
 		"const NUMBAT_DEADLINE_MS = 9000;",
-		"const NUMBAT_DEADLINE_MS = 500;",
+		"const NUMBAT_DEADLINE_MS = 2000;",
 		1,
 	)
 	writeOpenClawRuntimeTestFile(t, pluginPath, enforcedSource, 0o600)
