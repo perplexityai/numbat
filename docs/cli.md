@@ -590,7 +590,8 @@ a request already in flight, shares one 20-second deadline, which fits a
 request still in flight is canceled, its batch is not checkpointed and is sent
 again on the next start, and `ship` exits only after that pass has stopped, so
 it writes no state or diagnostics after releasing the state lock. A second
-SIGINT or SIGTERM terminates `ship` at once.
+SIGINT or SIGTERM sent at least 50 ms after the first terminates `ship` at once;
+signals sent back to back, as in `kill PID; kill PID`, can merge into one.
 
 ## hook
 
