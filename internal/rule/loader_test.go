@@ -1,6 +1,9 @@
 package rule
 
 import (
+	"io/fs"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -207,5 +210,163 @@ func TestLoadSourceAtSizeLimitDecodes(t *testing.T) {
 	}
 	if p.Name != "ok" {
 		t.Fatalf("name = %q", p.Name)
+	}
+}
+
+func TestRuleFilePathsFSConfigMapProjection(t *testing.T) {
+	const (
+		ruleA = "id: a\nversion: \"1.0\"\ntitle: A\nseverity: low\nexpr: 'true'\n"
+		ruleB = "id: b\nversion: \"1.0\"\ntitle: B\nseverity: low\nexpr: 'true'\n"
+		tests = "rule_id: a\ncases: []\n"
+	)
+	link := func(target string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte(target), Mode: fs.ModeSymlink}
+	}
+	fsys := fstest.MapFS{
+		"rules/..2026_01_01/a.yaml":            {Data: []byte(ruleA)},
+		"rules/..2026_01_01/a_tests.yaml":      {Data: []byte(tests)},
+		"rules/..2026_01_01/team/b.yaml":       {Data: []byte(ruleB)},
+		"rules/..2026_01_01/.git/config.yaml":  {Data: []byte(ruleB)},
+		"rules/..data":                         link("..2026_01_01"),
+		"rules/a.yaml":                         link("..data/a.yaml"),
+		"rules/a_tests.yaml":                   link("..data/a_tests.yaml"),
+		"rules/team":                           link("..data/team"),
+		"rules/..2026_01_01/team/b_tests.yaml": {Data: []byte("rule_id: b\ncases: []\n")},
+	}
+	paths, err := RuleFilePathsFS(fsys, "rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"rules/..data/a.yaml", "rules/..data/team/b.yaml"}; !reflect.DeepEqual(paths, want) {
+		t.Fatalf("rule paths = %q, want %q", paths, want)
+	}
+	testPaths, err := RuleTestFilePathsFS(fsys, "rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"rules/..data/a_tests.yaml", "rules/..data/team/b_tests.yaml"}; !reflect.DeepEqual(testPaths, want) {
+		t.Fatalf("test paths = %q, want %q", testPaths, want)
+	}
+	sources, err := LoadSourcesFS(fsys, "rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 || sources[0].Path != paths[0] || sources[1].Path != paths[1] {
+		t.Fatalf("sources = %+v, want one per path in %q", sources, paths)
+	}
+}
+
+func TestRuleFilePathsFSWithoutConfigMapDataSkipsHiddenDirectories(t *testing.T) {
+	fsys := fstest.MapFS{
+		"rules/a.yaml":             {Data: []byte("id: a\n")},
+		"rules/..data/a.yaml":      {Data: []byte("id: a\n")},
+		"rules/.github/ci.yml":     {Data: []byte("on: push\n")},
+		"rules/team/.hidden/x.yml": {Data: []byte("id: x\n")},
+		"rules/team/b.yml":         {Data: []byte("id: b\n")},
+	}
+	paths, err := RuleFilePathsFS(fsys, "rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"rules/a.yaml", "rules/team/b.yml"}; !reflect.DeepEqual(paths, want) {
+		t.Fatalf("rule paths = %q, want %q", paths, want)
+	}
+}
+
+func TestRuleFilePathsFSRejectsInvalidConfigMapData(t *testing.T) {
+	cases := []struct {
+		name   string
+		fsys   fstest.MapFS
+		errSub string
+	}{
+		{
+			name: "parent target",
+			fsys: fstest.MapFS{
+				"rules/..data":  {Data: []byte("../outside"), Mode: fs.ModeSymlink},
+				"outside/a.yml": {Data: []byte("id: a\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "absolute target",
+			fsys: fstest.MapFS{
+				"rules/..data": {Data: []byte("/etc"), Mode: fs.ModeSymlink},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "self target",
+			fsys: fstest.MapFS{
+				"rules/..data": {Data: []byte("."), Mode: fs.ModeSymlink},
+				"rules/a.yml":  {Data: []byte("id: a\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "target through a symlinked parent directory",
+			fsys: fstest.MapFS{
+				"rules/intermediate":  {Data: []byte(".."), Mode: fs.ModeSymlink},
+				"rules/..data":        {Data: []byte("intermediate/outside"), Mode: fs.ModeSymlink},
+				"rules/a.yml":         {Data: []byte("..data/a.yml"), Mode: fs.ModeSymlink},
+				"outside/a.yml":       {Data: []byte("id: a\n")},
+				"outside/team/b.yaml": {Data: []byte("id: b\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "revision directory is a symlink",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01": {Data: []byte("../outside"), Mode: fs.ModeSymlink},
+				"rules/..data":       {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/a.yml":      {Data: []byte("id: a\n")},
+			},
+			errSub: "resolves outside the rules directory",
+		},
+		{
+			name: "file symlink inside the projection",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01/a.yml": {Data: []byte("../../outside/a.yml"), Mode: fs.ModeSymlink},
+				"rules/..data":             {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/a.yml":            {Data: []byte("id: a\n")},
+			},
+			errSub: "may resolve outside the rules directory",
+		},
+		{
+			name: "directory symlink inside the projection",
+			fsys: fstest.MapFS{
+				"rules/..2026_01_01/a.yml": {Data: []byte("id: a\n")},
+				"rules/..2026_01_01/team":  {Data: []byte("../../outside"), Mode: fs.ModeSymlink},
+				"rules/..data":             {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"outside/b.yml":            {Data: []byte("id: b\n")},
+			},
+			errSub: "may resolve outside the rules directory",
+		},
+		{
+			name: "file target",
+			fsys: fstest.MapFS{
+				"rules/..data":       {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"rules/..2026_01_01": {Data: []byte("id: a\n")},
+			},
+			errSub: "is not a directory",
+		},
+		{
+			name: "missing target",
+			fsys: fstest.MapFS{
+				"rules/..data": {Data: []byte("..2026_01_01"), Mode: fs.ModeSymlink},
+				"rules/a.yml":  {Data: []byte("id: a\n")},
+			},
+			errSub: "file does not exist",
+		},
+	}
+	for tc := range slices.Values(cases) {
+		t.Run(tc.name, func(t *testing.T) {
+			paths, err := RuleFilePathsFS(tc.fsys, "rules")
+			if err == nil || !strings.Contains(err.Error(), tc.errSub) {
+				t.Fatalf("paths = %q err = %v, want error containing %q", paths, err, tc.errSub)
+			}
+			if _, err := LoadSourcesFS(tc.fsys, "rules"); err == nil || !strings.Contains(err.Error(), tc.errSub) {
+				t.Fatalf("LoadSourcesFS err = %v, want error containing %q", err, tc.errSub)
+			}
+		})
 	}
 }

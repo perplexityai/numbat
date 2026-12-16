@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -905,5 +906,341 @@ func TestDuplicateIDNamesDistinctSameNameSources(t *testing.T) {
 	b := strconv.Quote(filepath.Join("testdata", "rules_samename_b", "source.yaml"))
 	if !strings.Contains(errb, a) || !strings.Contains(errb, b) {
 		t.Fatalf("duplicate error should name both source paths %q and %q: %q", a, b, errb)
+	}
+}
+
+func TestRulesDirSkipsHiddenDirectories(t *testing.T) {
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		testsFormat = `
+rule_id: %s
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		protectedID       = "local.protected_action"
+		nestedID          = "local.nested_action"
+		dotfileID         = "local.dotfile_action"
+		workflow          = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+		configMapRevision = "..2026_01_01"
+		dirPerm           = 0o755
+		filePerm          = 0o644
+	)
+	protectedRule := fmt.Sprintf(ruleFormat, protectedID)
+	protectedTests := fmt.Sprintf(testsFormat, protectedID)
+	cases := []struct {
+		name  string
+		root  string
+		files map[string]string
+		links map[string]string
+		list  string
+		check string
+	}{
+		{
+			name: "kubernetes configmap mount loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":       protectedRule,
+				configMapRevision + "/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/team/rule.yaml":       protectedRule,
+				configMapRevision + "/team/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data": configMapRevision,
+				"team":   "..data/team",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "mixed flat and nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":              protectedRule,
+				configMapRevision + "/rule_tests.yaml":        protectedTests,
+				configMapRevision + "/team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				configMapRevision + "/team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+				"team":            "..data/team",
+			},
+			list:  protectedID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "hidden directory inside a kubernetes configmap projection is ignored",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":               protectedRule,
+				configMapRevision + "/.backup/rule.yaml":       protectedRule,
+				configMapRevision + "/.backup/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":    configMapRevision,
+				"rule.yaml": "..data/rule.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "non-rule yaml inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":                protectedRule,
+				".github/workflows/ci.yml": workflow,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "orphan companion test inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":               protectedRule,
+				".backup/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "duplicate rule and companion test in a hidden directory beneath a visible directory are ignored",
+			files: map[string]string{
+				"rule.yaml":                    protectedRule,
+				"team/.hidden/rule.yaml":       protectedRule,
+				"team/.hidden/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "visible nested directory and top-level dot-prefixed files still load",
+			files: map[string]string{
+				"team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				"team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+				".dotfile.yaml":          fmt.Sprintf(ruleFormat, dotfileID),
+				".dotfile_tests.yaml":    fmt.Sprintf(testsFormat, dotfileID),
+			},
+			list:  dotfileID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "rules directory whose own name starts with a dot still loads",
+			root: ".rules",
+			files: map[string]string{
+				"rule.yaml":       protectedRule,
+				"rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+	}
+	for c := range slices.Values(cases) {
+		t.Run(c.name, func(t *testing.T) {
+			if len(c.links) > 0 && runtime.GOOS == "windows" {
+				t.Skip("symlink creation is restricted on windows")
+			}
+			dir := filepath.Join(t.TempDir(), c.root)
+			for name, body := range c.files {
+				path := filepath.Join(dir, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), filePerm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range c.links {
+				if err := os.Symlink(filepath.FromSlash(target), filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for run := range slices.Values([]struct{ command, want string }{{"list", c.list}, {"check", c.check}}) {
+				out, errb, code := runCLI("rules", run.command, "--no-builtin-rules", "--rules-dir", dir)
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRulesDirRejectsConfigMapDataOutsideDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const (
+		rule = `
+id: local.protected_action
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		configMapRevision = "..2026_01_01"
+	)
+	type link struct{ name, target string }
+	for tc := range slices.Values([]struct {
+		name  string
+		dirs  []string
+		links func(outside string) []link
+	}{
+		{
+			name: "relative parent target",
+			links: func(string) []link {
+				return []link{{"..data", filepath.Join("..", "outside")}}
+			},
+		},
+		{
+			name: "absolute target",
+			links: func(outside string) []link {
+				return []link{{"..data", outside}}
+			},
+		},
+		{
+			name: "target through a symlinked parent directory",
+			links: func(string) []link {
+				return []link{{"intermediate", ".."}, {"..data", filepath.Join("intermediate", "outside")}}
+			},
+		},
+		{
+			name: "revision directory is a symlink",
+			links: func(string) []link {
+				return []link{{configMapRevision, filepath.Join("..", "outside")}, {"..data", configMapRevision}}
+			},
+		},
+		{
+			name: "file symlink inside the revision directory",
+			dirs: []string{configMapRevision},
+			links: func(string) []link {
+				return []link{
+					{filepath.Join(configMapRevision, "rule.yaml"), filepath.Join("..", "..", "outside", "rule.yaml")},
+					{"..data", configMapRevision},
+				}
+			},
+		},
+	}) {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			outside := filepath.Join(parent, "outside")
+			dir := filepath.Join(parent, "rules")
+			for d := range slices.Values(append([]string{outside, dir}, tc.dirs...)) {
+				if !filepath.IsAbs(d) {
+					d = filepath.Join(dir, d)
+				}
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for l := range slices.Values(append(tc.links(outside), link{"rule.yaml", filepath.Join("..data", "rule.yaml")})) {
+				if err := os.Symlink(l.target, filepath.Join(dir, l.name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for command := range slices.Values([]string{"list", "check"}) {
+				out, errb, code := runCLI("rules", command, "--no-builtin-rules", "--rules-dir", dir)
+				if code == 0 || out != "" || !strings.Contains(errb, "outside the rules directory") {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want ..data outside-directory error", command, code, out, errb)
+				}
+			}
+		})
+	}
+}
+
+func TestRulesDirLoadsSameFileOnceAcrossDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		tests = `
+rule_id: local.nested_action
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		configMapRevision = "..2026_01_01"
+	)
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "rules")
+	other := filepath.Join(parent, "other")
+	nested := fmt.Sprintf(ruleFormat, "local.nested_action")
+	for name, body := range map[string]string{
+		filepath.Join(dir, configMapRevision, "flat.yaml"):                 fmt.Sprintf(ruleFormat, "local.flat_action"),
+		filepath.Join(dir, configMapRevision, "team", "nested.yaml"):       nested,
+		filepath.Join(dir, configMapRevision, "team", "nested_tests.yaml"): tests,
+		filepath.Join(other, "nested.yaml"):                                nested,
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"..data": configMapRevision, "flat.yaml": "..data/flat.yaml", "team": "..data/team"} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for tc := range slices.Values([]struct {
+		name   string
+		dirs   []string
+		list   string
+		check  string
+		errSub string
+	}{
+		{name: "projected link directory", dirs: []string{dir, filepath.Join(dir, "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "revision directory through ..data", dirs: []string{dir, filepath.Join(dir, "..data", "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "different file with the same id", dirs: []string{dir, other}, errSub: `duplicate operator rule id "local.nested_action"`},
+	}) {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--no-builtin-rules"}
+			for d := range slices.Values(tc.dirs) {
+				args = append(args, "--rules-dir", d)
+			}
+			for run := range slices.Values([]struct{ command, want string }{{"list", tc.list}, {"check", tc.check}}) {
+				out, errb, code := runCLI(append([]string{"rules", run.command}, args...)...)
+				if tc.errSub != "" {
+					if code == 0 || out != "" || !strings.Contains(errb, tc.errSub) {
+						t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want error containing %q", run.command, code, out, errb, tc.errSub)
+					}
+					continue
+				}
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
 	}
 }
