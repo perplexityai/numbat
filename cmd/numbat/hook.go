@@ -210,6 +210,10 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	if !*streamFlag {
 		return opts.respond(stdin, stdout, stderr)
 	}
+	if err := opts.validateSink(); err != nil {
+		fmt.Fprintf(stderr, "hook: %v\n", err)
+		return 1
+	}
 	opts.engines = &hookEngineCache{}
 	if opts.httpURL != "" {
 		transport, ok := http.DefaultTransport.(*http.Transport)
@@ -294,6 +298,13 @@ func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code
 		writeFallback()
 	}
 
+	if opts.engines == nil && opts.enforce {
+		if err := opts.validateSink(); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", noDecisionMessage, err)
+			writeFallback()
+			return 0
+		}
+	}
 	deny, reason, denyAgent, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, stdin, stderr, opts)
 	if err != nil {
 		if opts.enforce {
@@ -356,6 +367,13 @@ type hookOptions struct {
 	enforce          bool
 	visitFlags       *flag.FlagSet
 	engines          *hookEngineCache
+	checkSinkOnly    bool
+}
+
+func (opts hookOptions) validateSink() error {
+	opts.checkSinkOnly = true
+	_, _, _, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, nil, io.Discard, opts)
+	return err
 }
 
 // handleHook maps one payload through the shared pipeline. A deny is returned
@@ -383,6 +401,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		return false, "", "", err
 	}
 	sink, err := buildSink(sinkConfig{
+		validateOnly:  opts.checkSinkOnly,
 		modes:         opts.modes,
 		defaultMode:   outputModeStdout,
 		file:          outputFile,
@@ -400,7 +419,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		// into the durable file, not truncate it on each invocation.
 		appendFile: true,
 	}, stderr)
-	if err != nil {
+	if err != nil || opts.checkSinkOnly {
 		return false, "", "", err
 	}
 

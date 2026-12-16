@@ -461,6 +461,48 @@ func TestHookStreamStampCoversLoadedRules(t *testing.T) {
 	}
 }
 
+func TestHookSinkConfiguration(t *testing.T) {
+	t.Setenv(envHTTPToken, "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing", "out")
+	base := []string{"hook", "PreToolUse", "--agent", "claude", "--emit", "findings", "--enforce"}
+	cases := []struct {
+		flags []string
+		want  string
+	}{
+		{[]string{"--output", "stdout"}, "--output stdout"},
+		{[]string{"--output", "file"}, "--output-file"},
+		{[]string{"--output", "file", "--output-file", dir}, "--output-file"},
+		{[]string{"--output", "http", "--http-url", "://"}, "invalid url"},
+		{[]string{"--output", "http", "--http-url", "http://example.invalid"}, "refusing plain http"},
+		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-auth", "bogus"}, "--http-auth"},
+		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-auth", "bearer"}, envHTTPToken},
+		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-batch-size", "0"}, "--http-batch-size"},
+		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-timeout", "0"}, "--http-timeout"},
+	}
+	for tc := range slices.Values(cases) {
+		args := slices.Concat(base, tc.flags)
+		out, diag, code := runCLIStdin(streamAllowPayload, args...)
+		if code != 0 || out != "{}\n" || !strings.Contains(diag, tc.want) {
+			t.Errorf("one-shot %v: exit=%d stdout=%q stderr=%q", tc.flags, code, out, diag)
+		}
+		out, diag, code = runCLIStdin("", append(args, "--stream")...)
+		if code != 1 || out != "" || !strings.Contains(diag, tc.want) {
+			t.Errorf("stream %v: exit=%d stdout=%q stderr=%q", tc.flags, code, out, diag)
+		}
+	}
+	sink := &streamSink{}
+	server := httptest.NewServer(sink)
+	t.Cleanup(server.Close)
+	args := append(base, "--stream", "--output", "http", "--http-url", server.URL, "--output", "file", "--output-file", path)
+	if _, diag, code := runCLIStdin("", args...); code != 0 || diag != "" {
+		t.Fatalf("valid stream: exit=%d stderr=%q", code, diag)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) || sink.requests.Load() != 0 {
+		t.Errorf("startup touched a sink: stat=%v requests=%d", err, sink.requests.Load())
+	}
+}
+
 func TestHookStreamHTTPBatches(t *testing.T) {
 	sink := &streamSink{}
 	server := httptest.NewUnstartedServer(sink)
