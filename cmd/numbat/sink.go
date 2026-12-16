@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,6 +45,7 @@ func printHTTPAuthEnvHelp(w io.Writer, liveIntegration bool) {
 
 // sinkConfig is the parsed --output* flag set, validated by buildSink.
 type sinkConfig struct {
+	validateOnly  bool
 	modes         []string
 	defaultMode   string
 	file          string
@@ -210,6 +212,16 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 		}
 	}
 
+	if cfg.validateOnly && sel.file {
+		info, err := os.Lstat(cfg.file)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("--output-file: %w", err)
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			return nil, errors.New("--output-file must name a regular file")
+		}
+		return nil, nil
+	}
 	var sinks []output.Sink
 	if sel.file {
 		if cfg.appendFile && cfg.fileMaxBytes > 0 {

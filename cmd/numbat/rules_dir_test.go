@@ -883,3 +883,80 @@ expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == 
 		})
 	}
 }
+
+func TestRulesDirLoadsSameFileOnceAcrossDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		tests = `
+rule_id: local.nested_action
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		configMapRevision = "..2026_01_01"
+	)
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "rules")
+	other := filepath.Join(parent, "other")
+	nested := fmt.Sprintf(ruleFormat, "local.nested_action")
+	for name, body := range map[string]string{
+		filepath.Join(dir, configMapRevision, "flat.yaml"):                 fmt.Sprintf(ruleFormat, "local.flat_action"),
+		filepath.Join(dir, configMapRevision, "team", "nested.yaml"):       nested,
+		filepath.Join(dir, configMapRevision, "team", "nested_tests.yaml"): tests,
+		filepath.Join(other, "nested.yaml"):                                nested,
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"..data": configMapRevision, "flat.yaml": "..data/flat.yaml", "team": "..data/team"} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for tc := range slices.Values([]struct {
+		name   string
+		dirs   []string
+		list   string
+		check  string
+		errSub string
+	}{
+		{name: "projected link directory", dirs: []string{dir, filepath.Join(dir, "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "revision directory through ..data", dirs: []string{dir, filepath.Join(dir, "..data", "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "different file with the same id", dirs: []string{dir, other}, errSub: `duplicate operator rule id "local.nested_action"`},
+	}) {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--no-builtin-rules"}
+			for d := range slices.Values(tc.dirs) {
+				args = append(args, "--rules-dir", d)
+			}
+			for run := range slices.Values([]struct{ command, want string }{{"list", tc.list}, {"check", tc.check}}) {
+				out, errb, code := runCLI(append([]string{"rules", run.command}, args...)...)
+				if tc.errSub != "" {
+					if code == 0 || out != "" || !strings.Contains(errb, tc.errSub) {
+						t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want error containing %q", run.command, code, out, errb, tc.errSub)
+					}
+					continue
+				}
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
+	}
+}
