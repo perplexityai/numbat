@@ -38,7 +38,11 @@ func piPluginSourceWithArgs(binary string, runtimeArgs []string, enforce bool) s
 	b.WriteString("const INCLUDE_REASONING = EXTRA_ARGS.includes(\"--include-reasoning\");\n")
 	b.WriteString("const MAX_REPLY_LENGTH = 1024 * 1024;\n")
 	b.WriteString("const NUMBAT_DEADLINE_MS = 9000;\n")
-	b.WriteString("const streams = {};\n\n")
+	b.WriteString("const DIAGNOSTIC_INTERVAL_MS = 60000;\n")
+	b.WriteString("const streams = {};\n")
+	b.WriteString("const streamStats = { startup_failure: 0, restart: 0, timeout: 0, protocol_error: 0, dropped_results: 0 };\n")
+	b.WriteString("const lastDiagnosticAt = {};\n")
+	b.WriteString("const streamStarted = {};\n\n")
 	b.WriteString(`function body(ctx, payload) {
   return {
     cwd: ctx?.cwd,
@@ -62,19 +66,38 @@ function forward(lifecycle, payload) {
   } catch (_) {}
 }
 
+function recordIssue(kind, lifecycle, count = 1) {
+  streamStats[kind] = (streamStats[kind] ?? 0) + count;
+  const key = lifecycle + ":" + kind;
+  const now = Date.now();
+  if (now - (lastDiagnosticAt[key] ?? 0) < DIAGNOSTIC_INTERVAL_MS) return;
+  lastDiagnosticAt[key] = now;
+  try {
+    process.stderr.write("numbat: pi " + lifecycle + " " + kind + " (total=" + streamStats[kind] + ")\n");
+  } catch (_) {}
+}
+
+function drainPending(s) {
+  const dropped = s.pending.splice(0);
+  if (s.lifecycle === "post-tool" && dropped.length) {
+    recordIssue("dropped_results", s.lifecycle, dropped.length);
+  }
+  for (const reply of dropped) reply(undefined);
+}
+
 function stopStream(s) {
   if (streams[s.lifecycle] !== s) return;
   delete streams[s.lifecycle];
   try {
     s.child.kill("SIGKILL");
   } catch (_) {}
-  for (const reply of s.pending.splice(0)) reply(undefined);
+  drainPending(s);
 }
 
 function closeStream(s) {
   if (streams[s.lifecycle] !== s) return Promise.resolve();
   delete streams[s.lifecycle];
-  for (const reply of s.pending.splice(0)) reply(undefined);
+  drainPending(s);
   if (s.child.exitCode !== null || s.child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     const killChild = () => {
@@ -104,22 +127,45 @@ function closeStream(s) {
 }
 
 function startStream(lifecycle) {
+  if (streamStarted[lifecycle]) recordIssue("restart", lifecycle);
+  streamStarted[lifecycle] = true;
   const child = spawn(NUMBAT_BIN, ["hook", lifecycle, "--agent", "pi", "--stream", ...EXTRA_ARGS], {
     stdio: ["pipe", "pipe", "ignore"],
   });
-  const s = (streams[lifecycle] = { lifecycle, child, pending: [], buffer: "" });
-  child.on("error", () => stopStream(s));
-  child.on("close", () => stopStream(s));
-  child.stdin.on("error", () => stopStream(s));
+  const s = (streams[lifecycle] = { lifecycle, child, pending: [], buffer: "", replied: false });
+  child.on("error", () => {
+    recordIssue("startup_failure", lifecycle);
+    stopStream(s);
+  });
+  child.on("close", () => {
+    if (!s.replied && streams[lifecycle] === s) recordIssue("startup_failure", lifecycle);
+    stopStream(s);
+  });
+  child.stdin.on("error", () => {
+    if (streams[lifecycle] === s) recordIssue("protocol_error", lifecycle);
+    stopStream(s);
+  });
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     const lines = (s.buffer + chunk).split("\n");
     s.buffer = lines.pop();
     for (const line of lines) {
-      if (!s.pending.length) return stopStream(s);
-      s.pending.shift()(line.length > MAX_REPLY_LENGTH ? undefined : line);
+      s.replied = true;
+      if (!s.pending.length) {
+        recordIssue("protocol_error", lifecycle);
+        return stopStream(s);
+      }
+      if (line.length > MAX_REPLY_LENGTH) {
+        recordIssue("protocol_error", lifecycle);
+        s.pending.shift()(undefined);
+      } else {
+        s.pending.shift()(line);
+      }
     }
-    if (s.buffer.length > MAX_REPLY_LENGTH) stopStream(s);
+    if (s.buffer.length > MAX_REPLY_LENGTH) {
+      recordIssue("protocol_error", lifecycle);
+      stopStream(s);
+    }
   });
   for (const handle of [child, child.stdin, child.stdout]) handle.unref?.();
   return s;
@@ -135,18 +181,24 @@ function decide(lifecycle, payload) {
     try {
       const input = JSON.stringify(payload) + "\n";
       s = (streams[lifecycle] ??= startStream(lifecycle));
-      const timer = setTimeout(() => stopStream(s), NUMBAT_DEADLINE_MS);
+      const timer = setTimeout(() => {
+        recordIssue("timeout", lifecycle);
+        stopStream(s);
+      }, NUMBAT_DEADLINE_MS);
       s.pending.push((line) => {
         clearTimeout(timer);
+        if (line === undefined) return resolve(undefined);
         try {
           const response = JSON.parse(line);
           resolve(response?.block === true ? response : undefined);
         } catch (_) {
+          recordIssue("protocol_error", lifecycle);
           resolve(undefined);
         }
       });
       s.child.stdin.write(input);
     } catch (_) {
+      recordIssue("protocol_error", lifecycle);
       if (s) stopStream(s);
       resolve(undefined);
     }
