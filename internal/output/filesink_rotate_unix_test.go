@@ -352,6 +352,28 @@ func TestRotationClosesSegmentBeforeIdle(t *testing.T) {
 	}
 }
 
+func TestPruneFailuresSummarized(t *testing.T) {
+	dir := t.TempDir()
+	files := make([]rotatedFile, 101)
+	for i := range files {
+		files[i].path = filepath.Join(dir, fmt.Sprintf("records.%019d", i))
+		if err := os.Mkdir(files[i].path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(files[i].path, "child"), nil, fileSinkPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var log RotationDiagnostics
+	pruneRotated(files, 1, &log)
+	var records bytes.Buffer
+	em := NewWithSinkAndDiagnostics(nopCloseSink{&records}, "test")
+	log.Flush(em)
+	if bytes.Count(records.Bytes(), []byte("\n")) != 1 || !strings.Contains(records.String(), "failed to remove 100") || !strings.Contains(records.String(), files[0].path) {
+		t.Fatalf("summary = %q", records.String())
+	}
+}
+
 func TestRotationExhaustionKeepsAppending(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.ndjson")
 	if err := os.WriteFile(path+".9999999999999999999", nil, fileSinkPerm); err != nil {

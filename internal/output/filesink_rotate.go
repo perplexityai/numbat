@@ -26,6 +26,7 @@ type FileRotation struct {
 
 type RotationDiagnostics struct {
 	first    string
+	failed   int
 	flushing bool
 }
 
@@ -40,10 +41,14 @@ func (d *RotationDiagnostics) Flush(em *Emitter) {
 	if d.first == "" {
 		return
 	}
+	if d.failed > 0 {
+		d.first = fmt.Sprintf("file sink: failed to remove %d rotated files; first error: %s", d.failed, d.first)
+	}
 	d.flushing = true
 	defer func() { d.flushing = false }()
 	em.Diag("warn", d.first)
 	d.first = ""
+	d.failed = 0
 }
 
 // rotatedFile is one retained segment, ordered by its numeric suffix.
@@ -117,11 +122,26 @@ func pruneRotated(files []rotatedFile, keep int, w io.Writer) {
 	if len(files) <= keep {
 		return
 	}
+	var first error
+	failed := 0
 	for _, f := range files[:len(files)-keep] {
 		if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintf(w, "file sink: remove rotated file %s: %v\n", f.path, err)
+			if first == nil {
+				first = err
+			}
+			failed++
 			continue
 		}
 		fmt.Fprintf(w, "file sink: removed rotated file %s (keeping newest %d)\n", f.path, keep)
+	}
+	if first != nil {
+		if d, ok := w.(*RotationDiagnostics); ok {
+			if d.failed == 0 {
+				d.first = first.Error()
+			}
+			d.failed += failed
+			return
+		}
+		fmt.Fprintf(w, "file sink: failed to remove %d rotated files; first error: %v\n", failed, first)
 	}
 }
