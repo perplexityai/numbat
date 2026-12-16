@@ -692,7 +692,11 @@ below.
                              for input, between payloads or within a payload
                              line, and is closed on accept only when every
                              connection has a payload line read in full and
-                             is evaluating or answering it. A
+                             is evaluating or answering it. Evaluation has no
+                             deadline of its own, so while it is stalled (for
+                             example on a locked output file or an
+                             unresponsive HTTP sink) 16 callers wait and
+                             later ones are closed on accept unanswered. A
                              connection is closed after 10 minutes idle
                              between payloads, when a started payload line
                              does not arrive within 10 seconds, or when its
