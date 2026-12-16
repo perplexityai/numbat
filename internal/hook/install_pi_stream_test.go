@@ -66,9 +66,12 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS), pidPath).CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s harness: %v\n%s", name, err, out)
+				cmd := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS), pidPath)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("%s harness: %v\nstdout:\n%s\nstderr:\n%s", name, err, stdout.Bytes(), stderr.Bytes())
 				}
 				if tt.shutdown == "detached-hang" || tt.shutdown == "abrupt-exit" {
 					pidData, err := os.ReadFile(pidPath)
@@ -81,7 +84,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 						t.Errorf("stalled stub pid %s outlived host exit: %v\n%s", pidStr, err, check)
 					}
 				}
-				if got := strings.TrimSpace(string(out)); got != tt.want {
+				if got := string(bytes.TrimSpace(stdout.Bytes())); got != tt.want {
 					t.Errorf("results = %q, want %q", got, tt.want)
 				}
 				got, err := os.ReadFile(logPath)
