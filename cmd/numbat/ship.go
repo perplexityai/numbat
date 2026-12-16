@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -443,6 +444,7 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 			return cursor, fmt.Errorf("read input %s: %w", inputPath, err)
 		}
 		if batch.reset {
+			fmt.Fprintf(stderr, "ship: checkpointed input %s at offset %d is no longer available; undelivered records may have been pruned or truncated\n", cmp.Or(cursor.checkpoint.FileID, inputPath), cursor.checkpoint.Offset)
 			resumed, err := cursor.resumeOldestUndrainedRotated(ctx, inputPath, stderr)
 			if err == nil && !resumed {
 				cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)

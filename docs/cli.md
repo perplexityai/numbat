@@ -546,7 +546,12 @@ On Unix, append writers without rotation enabled follow the active file after
 a rename, but only writers with rotation enabled check the size limit.
 If rotation fails before the rename, the writer reports the error and keeps
 appending to the active file, which can grow beyond the configured limit. Set
-`--output-file-keep` (1..1024) high enough to cover the longest delivery outage.
+`--output-file-max-bytes` and `--output-file-keep` (1..1024) so their product
+exceeds peak write throughput multiplied by the longest delivery outage, and
+keep `--poll` well below the time it takes to fill `--output-file-keep`
+segments at peak write rate. Routine pruning of already-drained segments is
+normal; when a checkpointed input is pruned or truncated before `ship` drains
+it, `ship` logs a warning on stderr noting possible loss before re-anchoring.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.
 
@@ -596,6 +601,22 @@ again on the next start, and `ship` exits only after that pass has stopped, so
 it writes no state or diagnostics after releasing the state lock. A second
 SIGINT or SIGTERM sent at least 50 ms after the first terminates `ship` at once;
 signals sent back to back, as in `kill PID; kill PID`, can merge into one.
+
+When shutting down producers (`hook --listen` or `collect`) alongside `ship`,
+stop intake and let producers flush and exit before sending SIGTERM to `ship`
+if every last record must be delivered before exit. If producers and `ship`
+receive SIGTERM together, records flushed before `ship`'s 20-second final pass
+finishes are delivered before exit and any later writes remain on disk for
+recovery on the next `ship` start.
+
+In a typical host setup, one `hook --stream --listen PATH` process per agent
+and lifecycle owns the Unix socket and writes rotating records with
+`--output-file`, `--output-file-max-bytes`, and `--output-file-keep`, while one
+`ship --input-file` process reads that file and its rotations independently and
+owns `--state-file` and HTTP delivery. Use `--listen` when multiple concurrent
+sessions on one host should share one warm process per agent and lifecycle; use
+stdin `--stream` when one caller manages a dedicated child process without a
+socket.
 
 ## hook
 
