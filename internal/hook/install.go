@@ -1384,7 +1384,7 @@ func writeHookConfig(path string, data []byte, managed bool) error {
 func writeFileAtomicMode(path string, data []byte, fileMode, dirMode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if dir != "" {
-		if err := os.MkdirAll(dir, dirMode); err != nil {
+		if err := mkdirAllMode(dir, dirMode); err != nil {
 			return err
 		}
 	}
@@ -1409,6 +1409,25 @@ func writeFileAtomicMode(path string, data []byte, fileMode, dirMode os.FileMode
 		return err
 	}
 	return replaceFile(tmpName, path)
+}
+
+// mkdirAllMode is os.MkdirAll that sets mode on each directory it creates,
+// because the process umask narrows the mode passed to mkdir.
+func mkdirAllMode(dir string, mode os.FileMode) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	if err := mkdirAllMode(filepath.Dir(dir), mode); err != nil {
+		return err
+	}
+	err := os.Mkdir(dir, mode)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dir, mode)
 }
 
 // backupSuffix is the fixed sibling suffix for the pristine pre-numbat backup.

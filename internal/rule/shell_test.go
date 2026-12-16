@@ -620,14 +620,13 @@ func TestAnalyzeShellCommandsResolvesAssignedExecutables(t *testing.T) {
 		{"printf dynamic format", `g=gh; format='%n'; dest=g; printf "$format" "$dest"; true; $g repo fork octo/repo`},
 		{"wrapped writer", `g=gh; dest=g; command builtin read "$dest"; true; $g repo fork octo/repo`},
 		{"resolved indirect writer", `w=read; g=gh; dest=g; true; $w "$dest"; true; $g repo fork octo/repo`},
-		{"adjacent after writer", `read dest; g=gh; $g repo fork octo/repo`},
 		{"writer after use", `g=gh; true; $g repo fork octo/repo; read dest`},
 		{"printing guard", `g=gh; printf '%s\n' start; true; $g repo fork octo/repo`},
 		{"arithmetic test", `g=gh; a=(x); test -v 'a[g=0]'; true; $g repo fork octo/repo`},
 		{"arithmetic bracket test", `g=gh; a=(x); [ -v 'a[g=0]' ]; true; $g repo fork octo/repo`},
 		{"arithmetic test clause", `g=gh; a=(x); [[ -v 'a[g=0]' ]]; true; $g repo fork octo/repo`},
 		{"dynamic test flag", `g=gh; flag=-v; test "$flag" 'a[g=0]'; true; $g repo fork octo/repo`},
-		{"statement bound", `g=gh; $g repo fork octo/repo; ` + strings.Repeat("true;", maxShellCommands)},
+		{"statement bound", `g=gh; true; $g repo fork octo/repo; ` + strings.Repeat("true;", maxShellCommands)},
 		{"split value bound", `g="gh ` + strings.Repeat("x ", maxShellListItems) + `"; true; $g repo fork octo/repo`},
 		{"prefix writer", `g=gh; g=echo true; $g repo fork octo/repo`},
 		{"implicit reply writer", `REPLY=gh; read; $REPLY repo fork octo/repo`},
@@ -728,6 +727,59 @@ func TestAnalyzeShellCommandsScriptResolvedExecutablesAreDetectionOnly(t *testin
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			analysis := analyzeShellCommandsDetailed(tt.source, dialectPOSIX)
+			if analysis.err != nil || !analysis.usable {
+				t.Fatalf("analysis = usable:%v err:%v", analysis.usable, analysis.err)
+			}
+			command := commandNamed(t, analysis.commands, "gh", 0)
+			if command.enforcementUnsafe != tt.unsafe || commandSafeForEnforcement(command) == tt.unsafe || tt.unsafe && analysis.enforcementSafe {
+				t.Fatalf("command unsafe = %v, analysis safe = %v, want unsafe %v", command.enforcementUnsafe, analysis.enforcementSafe, tt.unsafe)
+			}
+		})
+	}
+}
+
+func TestAnalyzeShellCommandsPrecedingAssignmentIgnoresInferenceGuards(t *testing.T) {
+	t.Parallel()
+	bound := strings.Repeat("{ :; };", maxShellCommands/2)
+	tests := []struct {
+		name     string
+		source   string
+		resolved bool
+		unsafe   bool
+	}{
+		{"adjacent after printf", `printf '%s\n' start; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent after test", `test -d .git; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent after bracket test", `[ -d .git ]; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent after test clause", `[[ -d .git ]]; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent after read", `read dest; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent after wait", `wait; g=gh; $g repo fork octo/repo`, true, false},
+		{"adjacent beyond statement bound", bound + `g=gh; $g repo fork octo/repo`, true, false},
+		{"script", `g=gh; true; $g repo fork octo/repo`, true, true},
+		{"script after printf", `printf '%s\n' start; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script after test", `test -d .git; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script after bracket test", `[ -d .git ]; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script after test clause", `[[ -d .git ]]; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script after read", `read dest; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script after wait", `wait; g=gh; true; $g repo fork octo/repo`, false, false},
+		{"script beyond statement bound", bound + `g=gh; true; $g repo fork octo/repo`, false, false},
+		{"adjacent after inferred writer", `w=echo; read w; true; $w x; g=gh; $g repo fork octo/repo`, false, false},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			analysis := analyzeShellCommandsDetailed(tt.source, dialectPOSIX)
+			if !tt.resolved {
+				if analysis.err == nil || !strings.Contains(analysis.err.Error(), "dynamic command executable") || analysis.enforcementSafe {
+					t.Fatalf("analysis = safe:%v err:%v, want detection-only dynamic executable", analysis.enforcementSafe, analysis.err)
+				}
+				for _, command := range analysis.commands {
+					if command.Name == "gh" {
+						t.Fatalf("resolved gh from %q: %#v", tt.source, command)
+					}
+				}
+				return
+			}
 			if analysis.err != nil || !analysis.usable {
 				t.Fatalf("analysis = usable:%v err:%v", analysis.usable, analysis.err)
 			}
