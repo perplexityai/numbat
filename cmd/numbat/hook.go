@@ -219,6 +219,7 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		}
 		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
+		defer opts.httpClient.CloseIdleConnections()
 	}
 	if _, err := opts.engine(); err != nil {
 		if opts.enforce {
@@ -242,9 +243,6 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		if !oversized {
 			var response bytes.Buffer
 			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-			if opts.httpClient != nil {
-				opts.httpClient.CloseIdleConnections()
-			}
 			if _, err := stdout.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1

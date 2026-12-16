@@ -304,8 +304,8 @@ func (c streamCase) run(t *testing.T) {
 	if got := sink.requests.Load() - requests; got != requests {
 		t.Errorf("stream sent %d sink requests, single invocations sent %d", got, requests)
 	}
-	if got, want := sink.connections.Load()-connections, sink.requests.Load()-requests; got != want {
-		t.Errorf("stream opened %d sink connections for %d requests, want one per request", got, want)
+	if got, want := sink.connections.Load()-connections, min(requests, 1); got != want {
+		t.Errorf("stream opened %d sink connections, want %d", got, want)
 	}
 }
 
@@ -537,8 +537,8 @@ func TestHookStreamHTTPBatches(t *testing.T) {
 	if code := run(args, strings.NewReader(strings.Repeat(catEnvPayload+"\n", 2)), io.Discard, &stderr); code != 0 {
 		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
 	}
-	if sink.connections.Load() != 2 || sink.requests.Load() <= 2 {
-		t.Errorf("got %d connections for %d requests, want multiple batches on one connection per frame", sink.connections.Load(), sink.requests.Load())
+	if sink.connections.Load() != 1 || sink.requests.Load() <= 2 {
+		t.Errorf("got %d connections for %d requests, want multiple batches on one stream connection", sink.connections.Load(), sink.requests.Load())
 	}
 }
 
