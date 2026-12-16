@@ -679,10 +679,14 @@ below.
                              mode, and it is not chmodded by path afterward.
                              Any local process running as the same user can
                              connect; place PATH in a directory only that
-                             user can enter. A socket at PATH is replaced
-                             only when connecting to it is refused; a live,
-                             busy, or unreachable socket and any other file
-                             are refused. At most 16 connections are
+                             user can enter. While serving, it holds an
+                             exclusive lock on PATH.lock (created with mode
+                             0600 and left in place), and a start that finds
+                             the lock held exits 1. A socket at PATH is
+                             replaced only when the lock is free and
+                             connecting to it is refused; a live, busy, or
+                             unreachable socket and any other file are
+                             refused. At most 16 connections are
                              served at once; when all are open, a new one
                              replaces the connection that has waited longest
                              for input, between payloads or within a payload

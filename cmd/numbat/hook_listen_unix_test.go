@@ -348,6 +348,37 @@ func TestHookListenRefusesNonSocketAndLiveSocket(t *testing.T) {
 	}
 }
 
+func TestHookListenRefusesPathLockedByLiveServer(t *testing.T) {
+	s := startListen(t, listenSocketPath(t))
+	if err := os.Rename(s.sock, s.sock+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.sock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errb := &syncBuffer{}
+	exit := make(chan int, 1)
+	go func() {
+		exit <- run(append(s.args, "--stream", "--listen", s.sock), strings.NewReader(""), &bytes.Buffer{}, errb)
+	}()
+	select {
+	case code := <-exit:
+		if code != 1 {
+			t.Errorf("exit = %d, want 1; stderr=%q", code, errb.String())
+		}
+	case <-time.After(listenWait):
+		t.Fatalf("second server replaced the socket of a live server; stderr=%q", errb.String())
+	}
+	if want := "is already being served"; !strings.Contains(errb.String(), want) {
+		t.Errorf("stderr = %q, want %q", errb.String(), want)
+	}
+}
+
 func TestHookListenRequiresStream(t *testing.T) {
 	args, _ := listenArgs(t)
 	for name, extra := range map[string][]string{

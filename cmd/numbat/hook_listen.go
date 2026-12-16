@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -100,9 +101,14 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 		fmt.Fprintf(stderr, "hook: --listen: %v\n", err)
 		return 1
 	}
-	ln, bound, err := listenHookSocket(path, l.probe)
+	lock, err := lockHookSocket(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: --listen: %v\n", err)
+		return 1
+	}
+	ln, bound, err := listenHookSocket(path, l.probe)
+	if err != nil {
+		fmt.Fprintf(stderr, "hook: --listen: %v\n", errors.Join(err, lock.Close()))
 		return 1
 	}
 	fmt.Fprintf(stderr, "hook: listening on %s\n", path)
@@ -154,7 +160,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 			}})
 		}()
 	}
-	removeErr := removeOwnSocket(path, bound)
+	removeErr := errors.Join(removeOwnSocket(path, bound), lock.Close())
 	if err := errors.Join(removeErr, active.drain(l.grace, l.logWait)); err != nil {
 		diag.logBounded(fmt.Sprintf("hook: %v\n", err), l.logWait)
 	}
@@ -303,6 +309,27 @@ func (q *listenLog) logBounded(msg string, wait time.Duration) {
 	case <-e.written:
 	case <-timeout:
 	}
+}
+
+func lockHookSocket(path string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Clean(path+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, hookSocketPerm)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s.lock exists and is not a regular file", path)
+	}
+	if err == nil {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		err = fmt.Errorf("%s is already being served", path)
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }
 
 func listenHookSocket(path string, probe time.Duration) (*net.UnixListener, fs.FileInfo, error) {
