@@ -39,8 +39,6 @@ const defaultHookHTTPTimeout = 5 * time.Second
 // diagnostics.
 const noDecisionMessage = "hook: no decision returned"
 
-const hookRulesSettle = 2 * time.Second
-
 // runHook dispatches the `hook` subcommand group: the live handler
 // (`numbat hook <event> --agent ...`) and the installer
 // (`numbat hook install|uninstall|status`).
@@ -221,6 +219,7 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		}
 		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
+		defer opts.httpClient.CloseIdleConnections()
 	}
 	if _, err := opts.engine(); err != nil {
 		if opts.enforce {
@@ -244,9 +243,6 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		if !oversized {
 			var response bytes.Buffer
 			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-			if opts.httpClient != nil {
-				opts.httpClient.CloseIdleConnections()
-			}
 			if _, err := stdout.Write(response.Bytes()); err != nil {
 				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
 				return 1
@@ -702,7 +698,7 @@ func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(str
 	}
 	sources, err := overlayRuleSources(builtins, operators)
 	if err != nil {
-		return nil, err
+		return buildEngine(dirs, noBuiltin)
 	}
 	eng, err := compileEffectiveEngine(sources, noBuiltin)
 	if err == nil {
@@ -739,9 +735,6 @@ func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.S
 				return "", err
 			}
 			modified := info.ModTime()
-			if time.Since(modified).Abs() < hookRulesSettle {
-				return "", fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
-			}
 			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
 				return "", err
 			}
