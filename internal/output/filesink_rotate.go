@@ -26,6 +26,7 @@ type FileRotation struct {
 
 type RotationDiagnostics struct {
 	first    string
+	removed  int
 	failed   int
 	flushing bool
 }
@@ -37,18 +38,25 @@ func (d *RotationDiagnostics) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (d *RotationDiagnostics) summary() string {
+	if d.removed == 0 && d.failed == 0 {
+		return d.first
+	}
+	message := fmt.Sprintf("file sink: removed rotated files: %d; failed to remove %d", d.removed, d.failed)
+	if d.first != "" {
+		message += "; first error: " + d.first
+	}
+	return message
+}
+
 func (d *RotationDiagnostics) Flush(em *Emitter) {
-	if d.first == "" {
+	message := d.summary()
+	if message == "" {
 		return
 	}
-	if d.failed > 0 {
-		d.first = fmt.Sprintf("file sink: failed to remove %d rotated files; first error: %s", d.failed, d.first)
-	}
 	d.flushing = true
-	defer func() { d.flushing = false }()
-	em.Diag("warn", d.first)
-	d.first = ""
-	d.failed = 0
+	defer func() { *d = RotationDiagnostics{} }()
+	em.Diag("warn", message)
 }
 
 // rotatedFile is one retained segment, ordered by its numeric suffix.
@@ -122,26 +130,28 @@ func pruneRotated(files []rotatedFile, keep int, w io.Writer) {
 	if len(files) <= keep {
 		return
 	}
-	var first error
-	failed := 0
+	d, buffered := w.(*RotationDiagnostics)
+	if !buffered {
+		d = &RotationDiagnostics{}
+	}
 	for _, f := range files[:len(files)-keep] {
-		if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
-			if first == nil {
-				first = err
+		if err := os.Remove(f.path); err != nil {
+			if os.IsNotExist(err) {
+				continue
 			}
-			failed++
+			if d.first == "" {
+				d.first = err.Error()
+			}
+			d.failed++
 			continue
 		}
-		fmt.Fprintf(w, "file sink: removed rotated file %s (keeping newest %d)\n", f.path, keep)
-	}
-	if first != nil {
-		if d, ok := w.(*RotationDiagnostics); ok {
-			if d.failed == 0 {
-				d.first = first.Error()
-			}
-			d.failed += failed
-			return
+		if buffered {
+			d.removed++
+		} else {
+			fmt.Fprintf(w, "file sink: removed rotated file %s (keeping newest %d)\n", f.path, keep)
 		}
-		fmt.Fprintf(w, "file sink: failed to remove %d rotated files; first error: %v\n", failed, first)
+	}
+	if !buffered && d.failed > 0 {
+		fmt.Fprintf(w, "file sink: failed to remove %d rotated files; first error: %s\n", d.failed, d.first)
 	}
 }

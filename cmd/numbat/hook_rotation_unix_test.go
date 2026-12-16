@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,28 @@ func TestEnforceRotationDiagnosticsStayInSink(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || !bytes.Contains(data, []byte("removed rotated file")) {
 		t.Fatalf("missing prune diagnostic: %q, %v", data, err)
+	}
+}
+
+func TestEnforceBulkPruneKeepsRecords(t *testing.T) {
+	args, path := listenArgs(t)
+	for i := range 100 {
+		if err := os.WriteFile(fmt.Sprintf("%s.%019d", path, i), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args = append(args, "--output-file-max-bytes", "1", "--output-file-keep", "2")
+	var stdout, stderr bytes.Buffer
+	if code := run(args, strings.NewReader(listenDenyPayload), &stdout, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), `"block":true`) {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+	segments, err := filepath.Glob(path + ".*")
+	if err != nil || len(segments) != 2 {
+		t.Fatalf("segments = %v, %v", segments, err)
+	}
+	enforcementRecord(t, readHookRecords(t, segments[1]))
+	if records := readHookRecords(t, path); len(records) != 1 || !strings.Contains(fmt.Sprint(records[0]["message"]), "removed rotated files: 100") {
+		t.Fatalf("summary = %v", records)
 	}
 }
 
