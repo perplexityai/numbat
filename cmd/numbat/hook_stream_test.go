@@ -128,7 +128,7 @@ func (r *streamRules) apply(t *testing.T, step streamStep) {
 	case streamAged:
 		r.when = r.when.Add(streamRuleStep)
 	case streamFresh:
-		r.when = time.Now().Add(hookRulesSettle / 2)
+		r.when = time.Now()
 	case streamAhead:
 		r.when = time.Now().Add(streamRuleAge)
 	}
@@ -306,6 +306,27 @@ func (c streamCase) run(t *testing.T) {
 	}
 	if got, want := sink.connections.Load()-connections, sink.requests.Load()-requests; got != want {
 		t.Errorf("stream opened %d sink connections for %d requests, want one per request", got, want)
+	}
+}
+
+func TestHookStreamImmediateRuleReuse(t *testing.T) {
+	rules := streamRules{dir: t.TempDir()}
+	opts := hookOptions{ruleDirs: multiFlag{rules.dir}, noBuiltin: true, engines: &hookEngineCache{}}
+	var previous *rule.Engine
+	for body := range slices.Values([]string{criticalEnforceRule, streamQuietRule}) {
+		rules.apply(t, streamStep{rules: map[string]string{streamRuleFile: body}, mtime: streamFresh})
+		updated, err := opts.engine()
+		if err != nil || updated == previous {
+			t.Fatalf("expected a new engine after the update: %v", err)
+		}
+		if next, err := opts.engine(); err != nil || next != updated {
+			t.Fatalf("unchanged rule recompiled immediately after the update: %v", err)
+		}
+		previous = updated
+	}
+	opts.ruleDirs = append(opts.ruleDirs, rules.dir)
+	if _, err := opts.engine(); err != nil {
+		t.Fatalf("overlapping rule paths: %v", err)
 	}
 }
 
@@ -553,7 +574,7 @@ func TestHookStream(t *testing.T) {
 			{line: catEnvPayload, rules: blocking},
 			{line: streamAllowPayload, rules: map[string]string{streamSecondRule: unconditionalEnforceRule}},
 		}},
-		{name: "rewrite inside the settle window is reloaded", agent: "claude", rules: blocking, steps: []streamStep{
+		{name: "immediate rewrite is reloaded", agent: "claude", rules: blocking, steps: []streamStep{
 			{line: catEnvPayload, rules: blocking, mtime: streamFresh},
 			{line: catEnvPayload, rules: quiet, mtime: streamKept},
 			{line: catEnvPayload},

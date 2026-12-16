@@ -39,8 +39,6 @@ const defaultHookHTTPTimeout = 5 * time.Second
 // diagnostics.
 const noDecisionMessage = "hook: no decision returned"
 
-const hookRulesSettle = 2 * time.Second
-
 // runHook dispatches the `hook` subcommand group: the live handler
 // (`numbat hook <event> --agent ...`) and the installer
 // (`numbat hook install|uninstall|status`).
@@ -702,7 +700,7 @@ func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(str
 	}
 	sources, err := overlayRuleSources(builtins, operators)
 	if err != nil {
-		return nil, err
+		return buildEngine(dirs, noBuiltin)
 	}
 	eng, err := compileEffectiveEngine(sources, noBuiltin)
 	if err == nil {
@@ -739,9 +737,6 @@ func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.S
 				return "", err
 			}
 			modified := info.ModTime()
-			if time.Since(modified).Abs() < hookRulesSettle {
-				return "", fmt.Errorf("rules entry %q changed within %s", name, hookRulesSettle)
-			}
 			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
 				return "", err
 			}

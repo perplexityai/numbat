@@ -641,9 +641,9 @@ below.
                              sink delivery finish for that payload.
                              Compiled rules are reused until a rule file under
                              a --rules-dir changes content, mode, size, or
-                             modification time. If a rule file changed in the
-                             last two seconds or a path cannot be read,
-                             numbat recompiles the rules for every payload. A
+                             modification time. Updated rules can be reused
+                             on the next payload. If a path cannot be read,
+                             numbat retries loading it on every payload. A
                              caller that abandons a response must restart
                              the process. Unavailable for agents with
                              exit-code denials.
