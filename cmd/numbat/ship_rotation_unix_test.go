@@ -943,3 +943,98 @@ func restoreShipTestFileMode(t *testing.T, path string) {
 	t.Helper()
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 }
+
+func TestShipMixedFleetFarFuturePlantDoesNotSkip20DigitSegments(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	statePath := inputPath + ".ship-state"
+
+	baseTime := time.Now().Truncate(time.Second).Add(-10 * time.Second)
+	seg1 := filepath.Join(dir, "records.ndjson.1700000000000000001")
+	seg2 := filepath.Join(dir, "records.ndjson.1700000000000000002")
+	planted := filepath.Join(dir, "records.ndjson.9999999999999999999")
+	line1 := `{"record_type":"event","event_id":"seg-1"}`
+	line2 := `{"record_type":"event","event_id":"seg-2"}`
+
+	for i, item := range []struct {
+		path string
+		line string
+	}{
+		{path: seg1, line: line1},
+		{path: seg2, line: line2},
+		{path: planted, line: line1},
+	} {
+		if err := os.WriteFile(item.path, []byte(item.line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseTime.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(item.path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(inputPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := newFlakySink()
+	sink.healthy.Store(true)
+	defer sink.srv.Close()
+	factory := newSinkFactory(sink.srv.URL)
+
+	cursor := newTestShipCursor()
+	plantedFile, err := openShipInput(planted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plantedID, err := shipFileIdentity(plantedFile)
+	_ = plantedFile.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cursor.rotationEOFID == plantedID {
+			break
+		}
+	}
+	if cursor.rotationEOFID != plantedID {
+		t.Fatalf("did not reach EOF confirmation on planted segment: rotationEOFID=%q want %q", cursor.rotationEOFID, plantedID)
+	}
+
+	wantLater := []string{
+		`{"record_type":"event","event_id":"seg-20-1"}`,
+		`{"record_type":"event","event_id":"seg-20-2"}`,
+		`{"record_type":"event","event_id":"seg-20-3"}`,
+	}
+	for i, line := range wantLater {
+		p := fmt.Sprintf("%s.1000000000000000000%d", inputPath, i)
+		if err := os.WriteFile(p, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseTime.Add(time.Duration(5+i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for range 12 {
+		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxShipBatchBytes, factory, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	delivered := make(map[string]int)
+	for line := range slices.Values(sink.deliveredLines()) {
+		delivered[string(line)]++
+	}
+	for line := range slices.Values(append([]string{line1, line2}, wantLater...)) {
+		if delivered[line] == 0 {
+			t.Fatalf("missing record %s; delivered=%v", line, delivered)
+		}
+	}
+}

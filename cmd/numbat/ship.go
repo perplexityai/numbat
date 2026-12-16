@@ -845,6 +845,16 @@ func rotatedCandidateBefore(a, b rotatedShipCandidate) bool {
 	return aNSec < bNSec
 }
 
+func rotatedCandidateStrictlyOlder(candidate, current rotatedShipCandidate) bool {
+	if candidate.hasNative && current.hasNative {
+		return candidate.nativeSeq < current.nativeSeq
+	}
+	if current.modTime.IsZero() {
+		return false
+	}
+	return candidate.modTime.Before(current.modTime)
+}
+
 // retainedShipSegments lists the retained numbat record files rotated from
 // activePath, oldest first. Candidates that cannot be inspected are reported in
 // the error alongside the ones that could.
@@ -938,7 +948,7 @@ func nextRotatedShipFileIDAfter(activePath string, drained []string, current rot
 		// A retained file older than the segment just drained is a backup or
 		// duplicate, not the next rotation. Equal timestamps remain eligible so
 		// coarse filesystems favor replay over skipping a segment.
-		if !containsShipFileID(drained, candidate.drainedID) && !rotatedCandidateBefore(candidate, current) {
+		if !containsShipFileID(drained, candidate.drainedID) && !rotatedCandidateStrictlyOlder(candidate, current) {
 			return candidate.fileID, nil
 		}
 	}
