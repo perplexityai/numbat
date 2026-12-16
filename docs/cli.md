@@ -538,6 +538,10 @@ Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
 retained file counts when its first line is a numbat record; a first line over
 the 64 MiB record limit counts only when the file ends with a newline. Rotation
 reserves only regular files with exactly 19 decimal digits after the dot.
+If a retained 19-digit rotated file is unreadable, `ship` logs the error to
+stderr and pauses delivery until it becomes readable so undelivered records are
+not skipped; unreadable same-prefix siblings with other names are ignored
+unless they match the checkpointed file.
 On Unix, append writers without rotation enabled follow the active file after
 a rename, but only writers with rotation enabled check the size limit.
 If rotation fails before the rename, the writer reports the error and keeps
