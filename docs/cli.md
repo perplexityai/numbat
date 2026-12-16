@@ -534,7 +534,9 @@ On rotation, `ship` drains retained, same-directory record files before moving
 to the active file. Keep rotations uncompressed until the state reaches the new
 active file; a segment deleted during an outage cannot be recovered.
 Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
-`<output-file>.<unix-nanoseconds>` names that `ship` drains in order. Rotation
+`<output-file>.<unix-nanoseconds>` names that `ship` drains in order. A
+retained file counts when its first line is a numbat record; a first line over
+the 64 MiB record limit counts only when the file ends with a newline. Rotation
 reserves only regular files with exactly 19 decimal digits after the dot.
 On Unix, append writers without rotation enabled follow the active file after
 a rename, but only writers with rotation enabled check the size limit.

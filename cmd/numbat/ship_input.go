@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,25 +13,24 @@ import (
 	"hash"
 	"io"
 	"os"
-	"time"
 )
 
 // resumeOldestUndrainedRotated anchors the cursor to the oldest retained
 // segment after the checkpoint can no longer identify the next input.
-func resumeOldestUndrainedRotated(inputPath string, cursor *shipCursor, stderr io.Writer) (bool, error) {
-	nextID, err := nextRotatedShipFileID(inputPath, cursor.checkpoint.DrainedFileIDs, time.Time{})
+func (c *shipCursor) resumeOldestUndrainedRotated(ctx context.Context, inputPath string, stderr io.Writer) (bool, error) {
+	nextID, err := rotatedShipCandidate{}.nextRotatedShipFileID(ctx, inputPath, c.checkpoint.DrainedFileIDs)
 	if err != nil {
 		return false, err
 	}
 	if nextID == "" {
 		return false, nil
 	}
-	drained := append([]string(nil), cursor.checkpoint.DrainedFileIDs...)
-	cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, nextID, 0, nil)
-	cursor.checkpoint.DrainedFileIDs = drained
-	cursor.rotationEOFID = ""
-	cursor.rotationEOFOffset = 0
-	if err := markShipSegmentsPassed(inputPath, &cursor.checkpoint, false); err != nil {
+	drained := append([]string(nil), c.checkpoint.DrainedFileIDs...)
+	c.checkpoint = newShipCheckpoint(c.checkpoint.DestinationSHA256, nextID, 0, nil)
+	c.checkpoint.DrainedFileIDs = drained
+	c.rotationEOFID = ""
+	c.rotationEOFOffset = 0
+	if err := c.checkpoint.markShipSegmentsPassed(ctx, inputPath, false); err != nil {
 		return false, err
 	}
 	fmt.Fprintf(stderr, "ship: re-anchored to %s in the retained rotation backlog; records may be delivered again\n", nextID)
@@ -41,8 +41,8 @@ func resumeOldestUndrainedRotated(inputPath string, cursor *shipCursor, stderr i
 // segments ordered before its file: every segment for the active file, and
 // for a rotated segment those with strictly older timestamps. Equal timestamps
 // stay unmarked so coarse filesystems favor replay over skipping a segment.
-func markShipSegmentsPassed(inputPath string, cp *shipCheckpoint, active bool) error {
-	candidates, err := retainedShipSegments(inputPath)
+func (cp *shipCheckpoint) markShipSegmentsPassed(ctx context.Context, inputPath string, active bool) error {
+	candidates, err := retainedShipSegments(ctx, inputPath)
 	if err != nil {
 		return err
 	}
@@ -72,13 +72,13 @@ func markShipSegmentsPassed(inputPath string, cp *shipCheckpoint, active bool) e
 // the oldest retained segment it has neither drained nor passed. Only rotation
 // of the checkpointed file adds such a segment, so the file's records now
 // start there even when a newer file reuses the checkpointed identity.
-func reanchorShipStart(inputPath string, cursor *shipCursor) (bool, error) {
+func reanchorShipStart(ctx context.Context, inputPath string, cursor *shipCursor) (bool, error) {
 	cp := cursor.checkpoint
 	if cp.FileID == "" || cp.Offset != 0 || cp.GuardBytes != 0 || cp.PassedFileIDs == nil {
 		return false, nil
 	}
 	known := append(append([]string(nil), cp.DrainedFileIDs...), cp.PassedFileIDs...)
-	nextID, err := nextRotatedShipFileID(inputPath, known, time.Time{})
+	nextID, err := rotatedShipCandidate{}.nextRotatedShipFileID(ctx, inputPath, known)
 	if err != nil {
 		if activeMatchesCheckpoint(inputPath, cp) {
 			return false, nil
@@ -93,7 +93,7 @@ func reanchorShipStart(inputPath string, cursor *shipCursor) (bool, error) {
 	cursor.checkpoint.DrainedFileIDs = drained
 	cursor.rotationEOFID = ""
 	cursor.rotationEOFOffset = 0
-	return true, markShipSegmentsPassed(inputPath, &cursor.checkpoint, false)
+	return true, cursor.checkpoint.markShipSegmentsPassed(ctx, inputPath, false)
 }
 
 func activeMatchesCheckpoint(path string, checkpoint shipCheckpoint) bool {
@@ -114,9 +114,9 @@ func isShipRecordFile(f *os.File) (bool, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return false, err
 	}
-	line, err := readShipLine(bufio.NewReader(f), maxShipRecordBytes, nil)
+	line, err := readShipLine(bufio.NewReader(io.LimitReader(f, maxShipRecordBytes+1)), maxShipRecordBytes, nil)
 	if errors.Is(err, errShipRecordTooLarge) {
-		return line.complete, nil
+		return line.complete || shipFileEndsWithNewline(f), nil
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
@@ -131,6 +131,16 @@ func isShipRecordFile(f *os.File) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+func shipFileEndsWithNewline(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return false
+	}
+	last := make([]byte, 1)
+	_, err = f.ReadAt(last, info.Size()-1)
+	return err == nil && last[0] == '\n'
 }
 
 func appendShipFileID(ids []string, id string, limit int) []string {

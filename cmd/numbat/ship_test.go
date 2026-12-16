@@ -691,6 +691,39 @@ func TestShipBoundsOversizedRecord(t *testing.T) {
 	}
 }
 
+func TestShipBoundsNewlineFreeSiblingScan(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	if err := os.WriteFile(inputPath, []byte(`{"record_type":"event","event_id":"a"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingPath := inputPath + ".1700000000000000000"
+	if err := os.WriteFile(siblingPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(siblingPath, 2*maxShipRecordBytes); err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := os.Open(siblingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sibling.Close()
+	valid, err := isShipRecordFile(sibling)
+	if err != nil || valid {
+		t.Fatalf("isShipRecordFile = %v, %v; want false, nil", valid, err)
+	}
+	if offset, err := sibling.Seek(0, io.SeekCurrent); err != nil || offset > maxShipRecordBytes+1 {
+		t.Fatalf("probe read %d bytes (err %v), want at most %d", offset, err, maxShipRecordBytes+1)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if candidates, err := retainedShipSegments(ctx, inputPath); !errors.Is(err, context.Canceled) || candidates != nil {
+		t.Fatalf("retainedShipSegments after shutdown = %v, %v; want nil, context.Canceled", candidates, err)
+	}
+}
+
 func TestShipLeavesPartialTrailingLine(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
