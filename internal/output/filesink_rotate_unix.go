@@ -158,10 +158,12 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 	// A file already at the limit (rotation was just enabled, or a writer
 	// stopped between its write and its rename) rotates before taking more.
 	if info.Size() >= s.rot.MaxBytes {
-		if err := s.rotateLocked(); err != nil {
-			return 0, false, err
+		s.rotateLocked()
+		if s.file == nil {
+			return 0, true, nil
 		}
-		return 0, true, nil
+		n, err = writeWholeOrRollback(s.file, p)
+		return n, false, err
 	}
 	n, err = writeWholeOrRollback(s.file, p)
 	if err != nil {
@@ -170,9 +172,7 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 	if after, err := s.file.Stat(); err == nil && after.Size() >= s.rot.MaxBytes {
 		// The record is already durable; a failed rename is retried by the
 		// next write's size check instead of failing this one.
-		if err := s.rotateLocked(); err != nil {
-			_, _ = fmt.Fprintf(s.rot.Log, "file sink: rotate %s: %v\n", s.path, err)
-		}
+		s.rotateLocked()
 	}
 	return n, false, nil
 }
@@ -180,7 +180,17 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 // rotateLocked renames the locked active file to its segment name and prunes
 // old segments. The caller holds the lock, so no cooperating writer can add
 // a record to the segment after the rename.
-func (s *rotatingFileSink) rotateLocked() error {
+func (s *rotatingFileSink) rotateLocked() {
+	if err := s.tryRotateLocked(); err != nil {
+		logRotationFailure(s.rot.Log, s.path, err)
+	}
+}
+
+func logRotationFailure(w io.Writer, path string, err error) {
+	fmt.Fprintf(w, "file sink: rotate %s: %v\n", path, err)
+}
+
+func (s *rotatingFileSink) tryRotateLocked() error {
 	retained, err := rotatedFiles(s.path)
 	if err != nil {
 		return err

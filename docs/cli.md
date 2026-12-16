@@ -537,7 +537,9 @@ Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
 `<output-file>.<unix-nanoseconds>` names that `ship` drains in order. Rotation
 reserves only regular files with exactly 19 decimal digits after the dot.
 On Unix, append writers without rotation enabled follow the active file after
-a rename, but only writers with rotation enabled check the size limit. Set
+a rename, but only writers with rotation enabled check the size limit.
+If rotation fails before the rename, the writer reports the error and keeps
+appending to the active file, which can grow beyond the configured limit. Set
 `--output-file-keep` (1..1024) high enough to cover the longest delivery outage.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.

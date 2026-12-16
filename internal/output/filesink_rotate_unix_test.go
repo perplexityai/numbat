@@ -352,6 +352,31 @@ func TestRotationClosesSegmentBeforeIdle(t *testing.T) {
 	}
 }
 
+func TestRotationExhaustionKeepsAppending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.ndjson")
+	if err := os.WriteFile(path+".9999999999999999999", nil, fileSinkPerm); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	sink, err := NewFileSinkAppendRotating(path, FileRotation{MaxBytes: 1, Keep: 1, Log: &log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	record := rotateRecord("hook", 1)
+	for range 2 {
+		if _, err := sink.Write(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, bytes.Repeat(record, 2)) {
+		t.Fatalf("active records = %q, %v", data, err)
+	}
+	if !strings.Contains(log.String(), "no remaining 19-digit suffix") {
+		t.Fatalf("missing warning: %q", log.String())
+	}
+}
+
 func TestRotatedNameErrors(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := rotatedName(filepath.Join(dir, strings.Repeat("a", 240)), 0, nil); !errors.Is(err, syscall.ENAMETOOLONG) {
