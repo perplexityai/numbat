@@ -692,7 +692,10 @@ below.
                              for input, between payloads or within a payload
                              line, and is closed on accept only when every
                              connection has a payload line read in full and
-                             is evaluating or answering it. Evaluation has no
+                             is evaluating or answering it. Accepting pauses
+                             one millisecond after each replacement, so a
+                             caller that has just connected is read before
+                             it can be replaced in turn. Evaluation has no
                              deadline of its own, so while it is stalled (for
                              example on a locked output file or an
                              unresponsive HTTP sink) 16 callers wait and

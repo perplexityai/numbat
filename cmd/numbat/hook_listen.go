@@ -38,6 +38,8 @@ const hookListenMaxConns = 16
 
 const hookListenLogQueue = 64
 
+const hookListenEvictGap = time.Millisecond
+
 const (
 	hookListenIdle  = 10 * time.Minute
 	hookListenFrame = 10 * time.Second
@@ -53,6 +55,7 @@ type hookListener struct {
 	idle     time.Duration
 	frame    time.Duration
 	write    time.Duration
+	evictGap time.Duration
 	maxConns int
 }
 
@@ -74,6 +77,9 @@ func (l hookListener) withFallbacks() hookListener {
 	}
 	if l.write == 0 {
 		l.write = hookListenWrite
+	}
+	if l.evictGap == 0 {
+		l.evictGap = hookListenEvictGap
 	}
 	if l.maxConns == 0 {
 		l.maxConns = hookListenMaxConns
@@ -140,7 +146,7 @@ func (opts hookOptions) serveListen(ctx context.Context, l hookListener) int {
 			}
 			break
 		}
-		if !l.admit(conn, active) {
+		if !l.admit(ctx, conn, active) {
 			continue
 		}
 		go func() {
@@ -253,7 +259,7 @@ func (c *listenConns) drain(grace, logWait time.Duration) error {
 	return errors.Join(err, fmt.Errorf("closed connections still busy after %s", grace))
 }
 
-func (l hookListener) admit(conn net.Conn, active *listenConns) bool {
+func (l hookListener) admit(ctx context.Context, conn net.Conn, active *listenConns) bool {
 	stderr := l.stderr
 	evicted, ok := active.admit(conn, l.maxConns)
 	if !ok {
@@ -264,6 +270,12 @@ func (l hookListener) admit(conn net.Conn, active *listenConns) bool {
 	}
 	if err := evicted.Close(); err != nil {
 		fmt.Fprintf(stderr, "hook: close connection over the limit: %v\n", err)
+	}
+	if ok {
+		select {
+		case <-time.After(l.evictGap):
+		case <-ctx.Done():
+		}
 	}
 	return ok
 }
