@@ -479,6 +479,8 @@ func TestHookSinkConfiguration(t *testing.T) {
 		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-auth", "bearer"}, envHTTPToken},
 		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-batch-size", "0"}, "--http-batch-size"},
 		{[]string{"--output", "http", "--http-url", "https://example.invalid", "--http-timeout", "0"}, "--http-timeout"},
+		{[]string{"--output", "file", "--output-file", path, "--output-file-max-bytes", "10", "--output-file-keep", "0"}, "--output-file-keep"},
+		{[]string{"--output", "file", "--output-file", path, "--output-file-max-bytes", "10", "--output-file-keep", "5000"}, "--output-file-keep"},
 	}
 	for tc := range slices.Values(cases) {
 		args := slices.Concat(base, tc.flags)
@@ -489,6 +491,10 @@ func TestHookSinkConfiguration(t *testing.T) {
 		out, diag, code = runCLIStdin("", append(args, "--stream")...)
 		if code != 1 || out != "" || !strings.Contains(diag, tc.want) {
 			t.Errorf("stream %v: exit=%d stdout=%q stderr=%q", tc.flags, code, out, diag)
+		}
+		out, diag, code = runCLIStdin("", append(args, "--stream", "--listen", dir)...)
+		if code != 1 || out != "" || !strings.Contains(diag, tc.want) {
+			t.Errorf("listen %v: exit=%d stdout=%q stderr=%q", tc.flags, code, out, diag)
 		}
 	}
 	sink := &streamSink{}

@@ -722,7 +722,7 @@ Enforce mode requires `--emit findings` (or `all`) and a `file` and/or `http`
 sink; stdout output is rejected so operator findings cannot enter the agent's
 control channel. Invalid sink settings are reported on stderr. A one-shot hook
 returns passthrough and exits with `0`; `--stream` exits with `1` before
-reading stdin. Validation does not open the output file
+reading stdin or binding a listener. Validation does not open the output file
 or send HTTP requests. After the sink opens, enforce-mode diagnostics are emitted as
 records on it even when only findings were selected; decision failures return
 only a generic message on hook stderr. For durable capture use
