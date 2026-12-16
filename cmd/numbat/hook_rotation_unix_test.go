@@ -30,8 +30,34 @@ func TestEnforceRotationDiagnosticsStayInSink(t *testing.T) {
 	if err != nil || len(segments) != 1 {
 		t.Fatalf("segments = %v, %v", segments, err)
 	}
-	data, err := os.ReadFile(segments[0])
+	data, err := os.ReadFile(path)
 	if err != nil || !bytes.Contains(data, []byte("removed rotated file")) {
 		t.Fatalf("missing prune diagnostic: %q, %v", data, err)
+	}
+}
+
+func TestEnforceRotationWithoutDirectoryRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can list mode 0311 directories")
+	}
+	args, _ := listenArgs(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "records.ndjson")
+	if err := os.Chmod(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	args = append(args, "--output-file", path, "--output-file-max-bytes", "1")
+	var stdout, stderr bytes.Buffer
+	if code := run(args, strings.NewReader(listenDenyPayload), &stdout, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), `"block":true`) {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || bytes.Count(data, []byte(`"record_type":"diagnostic"`)) != 1 || !bytes.Contains(data, []byte("file sink: rotate")) {
+		t.Fatalf("records = %q, %v", data, err)
 	}
 }

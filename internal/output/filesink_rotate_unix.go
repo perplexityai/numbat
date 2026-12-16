@@ -151,7 +151,8 @@ func (s *rotatingFileSink) writeLocked(p []byte) (n int, retry bool, err error) 
 	if !os.SameFile(info, current) {
 		return 0, true, nil
 	}
-	if s.rot.MaxBytes == 0 {
+	diag, _ := s.rot.Log.(*RotationDiagnostics)
+	if s.rot.MaxBytes == 0 || (diag != nil && diag.flushing) {
 		n, err = writeWholeOrRollback(s.file, p)
 		return n, false, err
 	}

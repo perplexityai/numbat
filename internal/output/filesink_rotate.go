@@ -1,6 +1,7 @@
 package output
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +22,28 @@ type FileRotation struct {
 	Keep int
 	// Log receives one line per deleted segment and any rotation failure.
 	Log io.Writer
+}
+
+type RotationDiagnostics struct {
+	first    string
+	flushing bool
+}
+
+func (d *RotationDiagnostics) Write(p []byte) (int, error) {
+	if d.first == "" {
+		d.first = string(bytes.TrimSuffix(p, []byte("\n")))
+	}
+	return len(p), nil
+}
+
+func (d *RotationDiagnostics) Flush(em *Emitter) {
+	if d.first == "" {
+		return
+	}
+	d.flushing = true
+	defer func() { d.flushing = false }()
+	em.Diag("warn", d.first)
+	d.first = ""
 }
 
 // rotatedFile is one retained segment, ordered by its numeric suffix.

@@ -597,7 +597,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		return false, "", "", err
 	}
 	rotationLog := stderr
-	var rotationDiagnostics strings.Builder
+	var rotationDiagnostics output.RotationDiagnostics
 	if opts.enforce {
 		rotationLog = &rotationDiagnostics
 	}
@@ -635,14 +635,9 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	} else {
 		em = output.NewWithSink(sink, stderr, run, contentEmitterOptions(opts.content, opts.contentScope, opts.maxRecordBytes)...)
 	}
-	flushRotationDiagnostics := func() {
-		for line := range strings.Lines(rotationDiagnostics.String()) {
-			em.Diag("warn", strings.TrimSuffix(line, "\n"))
-		}
-	}
 	closeWithDiagnostic := func(err error) error {
 		em.Diag("error", err.Error())
-		flushRotationDiagnostics()
+		rotationDiagnostics.Flush(em)
 		return errors.Join(err, em.Close())
 	}
 
@@ -764,7 +759,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			processErr = errors.Join(processErr, fmt.Errorf("emit enforcement decision %s: %w", decision.DecisionID, emitErr))
 		}
 	}
-	flushRotationDiagnostics()
+	rotationDiagnostics.Flush(em)
 	recordErrors := em.Stats().RecordErrors
 
 	// Close the sink before deciding to block: a sink error means the run did not

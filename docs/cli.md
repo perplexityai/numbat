@@ -727,7 +727,9 @@ returns passthrough and exits with `0`; `--stream` exits with `1` before
 reading stdin or binding a listener. Validation does not open the output file
 or send HTTP requests. After the sink opens, enforce-mode diagnostics are emitted as
 records on it even when only findings were selected; decision failures return
-only a generic message on hook stderr. For durable capture use
+only a generic message on hook stderr. Enforce mode appends a single rotation
+summary per call when needed, without rotating the file for that summary.
+For durable capture use
 `--output=file`; repeat `--output file --output http` only when you also want a
 direct HTTP delivery attempt. `--emit` has the same record selection as `scan`
 and `collect`. Hook HTTP requests default to a five-second timeout so a slow
