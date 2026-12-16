@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ func loadRuleSources(rulesDirs []string, noBuiltin bool) ([]rule.Source, error) 
 		}
 	}
 	var operatorSources []rule.Source
+	firstPath := map[string]string{}
 	for _, dir := range rulesDirs {
 		info, err := os.Stat(dir)
 		if err != nil {
@@ -129,9 +131,35 @@ func loadRuleSources(rulesDirs []string, noBuiltin bool) ([]rule.Source, error) 
 		for i := range userSources {
 			userSources[i].Path = filepath.Join(dir, userSources[i].Path)
 		}
-		operatorSources = append(operatorSources, userSources...)
+		for source := range slices.Values(userSources) {
+			if len(source.Rules) != 1 {
+				operatorSources = append(operatorSources, source)
+				continue
+			}
+			id := source.Rules[0].ID
+			prev, seen := firstPath[id]
+			if seen && sameFile(prev, source.Path) {
+				continue
+			}
+			if !seen {
+				firstPath[id] = source.Path
+			}
+			operatorSources = append(operatorSources, source)
+		}
 	}
 	return overlayRuleSources(builtins, operatorSources)
+}
+
+func sameFile(a, b string) bool {
+	infoA, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 // overlayRuleSources applies the one intentional precedence boundary in rule
