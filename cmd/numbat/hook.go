@@ -306,8 +306,11 @@ func (p *streamPeer) writeDeadline() error {
 }
 
 func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) {
-	if p == nil || in.oversized {
+	if p == nil {
 		return 0, true
+	}
+	if in.oversized {
+		return 0, p.awaitInput()
 	}
 	if p.stopped() {
 		return 0, false
@@ -330,14 +333,19 @@ func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) 
 }
 
 func (p *streamPeer) peek(frames *bufio.Reader) error {
-	if p.waiting != nil && !p.waiting(true) {
+	if !p.awaitInput() {
 		return net.ErrClosed
 	}
 	_, err := frames.Peek(1)
-	if p.waiting != nil && !p.waiting(false) {
-		return net.ErrClosed
-	}
 	return err
+}
+
+func (p *streamPeer) awaitInput() bool {
+	return p.waiting == nil || p.waiting(true)
+}
+
+func (p *streamPeer) framed() bool {
+	return p == nil || p.waiting == nil || p.waiting(false)
 }
 
 type streamIO struct {
@@ -438,6 +446,9 @@ func (opts hookOptions) serveStream(s streamIO) int {
 			return code
 		}
 		err := in.next()
+		if !s.peer.framed() {
+			return 0
+		}
 		if code, ok := s.readFailure(err, len(in.frame)); !ok {
 			return code
 		}

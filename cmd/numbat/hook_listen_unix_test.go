@@ -557,7 +557,24 @@ func TestHookListenEvictsLongestIdlePeerAtCapacity(t *testing.T) {
 	}
 }
 
-func TestListenConnsRefusesWhenEveryPeerIsMidFrame(t *testing.T) {
+func TestHookListenReplacesHalfOpenPeersAtCapacity(t *testing.T) {
+	s := startListen(t, listenSocketPath(t))
+	held := make([]net.Conn, 16)
+	for i := range held {
+		held[i] = s.dial()
+		if _, err := held[i].Write([]byte(`{"session_id":`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	conn := s.dial()
+	if got := exchange(t, conn, bufio.NewReader(conn), listenDenyPayload); !strings.HasPrefix(got, `{"block":true,`) {
+		t.Fatalf("response with every slot mid-frame = %q", got)
+	}
+	expectClosed(t, held[0], listenPrompt)
+}
+
+func TestListenConnsRefusesWhenEveryPeerHasAFrame(t *testing.T) {
 	active := &listenConns{conns: map[net.Conn]time.Time{}}
 	pipe := func() net.Conn {
 		server, client := net.Pipe()
@@ -579,7 +596,7 @@ func TestListenConnsRefusesWhenEveryPeerIsMidFrame(t *testing.T) {
 		}
 	}
 	if evicted, ok := active.admit(pipe(), len(busy)); ok || evicted != nil {
-		t.Fatalf("admit with every peer mid-frame = %v, %v; want refused", evicted, ok)
+		t.Fatalf("admit with every peer holding a frame = %v, %v; want refused", evicted, ok)
 	}
 	if !active.waiting(busy[1], true) {
 		t.Fatal("idle connection lost its slot")

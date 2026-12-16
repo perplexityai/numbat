@@ -684,10 +684,11 @@ below.
                              busy, or unreachable socket and any other file
                              are refused. At most 16 connections are
                              served at once; when all are open, a new one
-                             replaces the connection idle longest between
-                             payloads, and is closed on accept only when
-                             every connection is sending a payload or
-                             awaiting its response. A
+                             replaces the connection that has waited longest
+                             for input, between payloads or within a payload
+                             line, and is closed on accept only when every
+                             connection has a payload line read in full and
+                             is evaluating or answering it. A
                              connection is closed after 10 minutes idle
                              between payloads, when a started payload line
                              does not arrive within 10 seconds, or when its
