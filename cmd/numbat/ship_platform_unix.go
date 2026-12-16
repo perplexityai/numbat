@@ -40,7 +40,7 @@ func shipPathIdentity(path string) (string, error) {
 	if err := syscall.Lstat(path, &stat); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino), nil
+	return fmt.Sprintf("%x:%x", uint64(int64(stat.Dev)), stat.Ino), nil
 }
 
 func replaceShipState(from, to string) error { return os.Rename(from, to) }
