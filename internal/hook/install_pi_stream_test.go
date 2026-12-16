@@ -28,6 +28,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 		{name: "deny blocks", batches: [][]string{{"deny"}}, want: "block", log: "start\n"},
 		{name: "allow passes", batches: [][]string{{"allow"}}, want: "allow", log: "start\n"},
 		{name: "unawaited calls answered in order", batches: [][]string{{"deny", "allow", "allow"}}, want: "block allow allow", log: "start\n"},
+		{name: "interleaved parallel calls and results reach right callers before next turn", batches: [][]string{{"deny1", "result-record", "allow", "deny2", "result"}, {"next-turn"}}, want: "block:r1 allow allow block:r2 allow allow", log: "start\nstart\nresult-recorded\nnext-turn\n"},
 		{name: "unreadable reply allows", batches: [][]string{{"garbage"}, {"deny"}}, want: "allow block", log: "start\n"},
 		{name: "exit before reply allows and restarts", batches: [][]string{{"exit"}, {"deny"}}, want: "allow block", log: "start\nstart\n"},
 		{name: "unsolicited reply restarts", batches: [][]string{{"extra"}, {"allow"}}, want: "allow allow", log: "start\nstart\n"},
@@ -66,9 +67,12 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS), pidPath).CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s harness: %v\n%s", name, err, out)
+				cmd := exec.Command(host, path, string(batches), tt.shutdown, strconv.Itoa(tt.deadlineMS), pidPath)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("%s harness: %v\nstdout:\n%s\nstderr:\n%s", name, err, stdout.Bytes(), stderr.Bytes())
 				}
 				if tt.shutdown == "detached-hang" || tt.shutdown == "abrupt-exit" {
 					pidData, err := os.ReadFile(pidPath)
@@ -81,7 +85,7 @@ func TestGeneratedPiPreToolStream(t *testing.T) {
 						t.Errorf("stalled stub pid %s outlived host exit: %v\n%s", pidStr, err, check)
 					}
 				}
-				if got := strings.TrimSpace(string(out)); got != tt.want {
+				if got := string(bytes.TrimSpace(stdout.Bytes())); got != tt.want {
 					t.Errorf("results = %q, want %q", got, tt.want)
 				}
 				got, err := os.ReadFile(logPath)
@@ -102,7 +106,7 @@ if (!process.argv.includes("--stream")) process.exit(1);
 const logPath = %q;
 fs.appendFileSync(logPath, "start\n");
 const deny = '{"block":true,"reason":"r"}\n';
-const replies = { deny, result: deny, allow: "{}\n", extra: "{}\n" + deny, huge: deny.replace(':"r"', ':"' + "r".repeat(1 << 20) + '"'), flood: "x".repeat(2 << 20) };
+const replies = { deny, deny1: '{"block":true,"reason":"r1"}\n', deny2: '{"block":true,"reason":"r2"}\n', result: deny, allow: "{}\n", extra: "{}\n" + deny, huge: deny.replace(':"r"', ':"' + "r".repeat(1 << 20) + '"'), flood: "x".repeat(2 << 20) };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const command = JSON.parse(line).tool_input.command;
   if (command === "exit") process.exit(0);
@@ -116,6 +120,18 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       fs.appendFileSync(logPath, "flushed\n");
       process.stdout.write("{}\n");
     }, 50);
+    return;
+  }
+  if (command === "result-record") {
+    setTimeout(() => {
+      fs.appendFileSync(logPath, "result-recorded\n");
+      process.stdout.write("{}\n");
+    }, 20);
+    return;
+  }
+  if (command === "next-turn") {
+    fs.appendFileSync(logPath, "next-turn\n");
+    process.stdout.write("{}\n");
     return;
   }
   if (command === "close") {
@@ -167,7 +183,7 @@ const call = (command) => {
       throw new Error("sync write failure");
     };
   }
-  return handlers.get(command === "result" || command === "flush" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
+  return handlers.get(command === "result" || command === "result-record" || command === "flush" ? "tool_result" : "tool_call")({ toolCallId: command, toolName: "bash", input: { command } }, ctx);
 };
 const results = [];
 const realSetTimeout = setTimeout;
@@ -177,7 +193,7 @@ globalThis.setTimeout = (fn, ms) => realSetTimeout(() => {
   fn();
 }, shutdownDeadline || ms);
 for (const batch of JSON.parse(process.argv[2]) ?? []) {
-  for (const result of await Promise.all(batch.map(call))) results.push(result?.block === true ? "block" : "allow");
+  for (const result of await Promise.all(batch.map(call))) results.push(result?.block === true ? (result.reason === "r" ? "block" : "block:" + result.reason) : "allow");
 }
 const shutdown = process.argv[3];
 shutdownDeadline = Number(process.argv[4]);
