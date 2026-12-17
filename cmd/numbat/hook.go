@@ -590,7 +590,10 @@ func (opts hookOptions) validateSink() error {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	deadline := time.Now().Add(cmp.Or(opts.evaluationBudget, defaultHookEvaluationBudget))
+	if opts.evaluationBudget == 0 {
+		opts.evaluationBudget = defaultHookEvaluationBudget
+	}
+	deadline := time.Now().Add(opts.evaluationBudget)
 	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
