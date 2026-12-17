@@ -12,8 +12,6 @@ import (
 // ToolPayloadMaxBytes matches the maximum supported JSONL record size.
 const ToolPayloadMaxBytes = 16 << 20
 
-// toolPayload keeps the original JSON representation out of default marshaling.
-// Source readers and this bound cap memory.
 type toolPayload struct {
 	text      string
 	bytes     int

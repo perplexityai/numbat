@@ -37,7 +37,7 @@ func BenchmarkHookLongCommand(b *testing.B) {
 	b.Run("mixed40", func(b *testing.B) {
 		dir := b.TempDir()
 		var patterns []string
-		for _, n := range []int{152, 250, 350, 450, 635} {
+		for n := range slices.Values([]int{152, 250, 350, 450, 635}) {
 			patterns = append(patterns, `event.command.matches("(?i)`+strings.Repeat("z", n-4)+`")`)
 		}
 		for i := range 40 {

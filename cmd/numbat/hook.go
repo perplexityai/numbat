@@ -37,7 +37,7 @@ import (
 // long-running collector retain their 30-second default.
 const defaultHookHTTPTimeout = 5 * time.Second
 
-const hookEvaluationBudget = 4 * time.Second
+const defaultHookEvaluationBudget = 4 * time.Second
 
 // noDecisionMessage is the only enforce-mode failure detail written to the
 // invoking host. Once open, the operator-facing record sink carries available
@@ -575,6 +575,7 @@ type hookOptions struct {
 	ruleDirs         multiFlag
 	noBuiltin        bool
 	enforce          bool
+	evaluationBudget time.Duration
 	visitFlags       *flag.FlagSet
 	engines          *hookEngineCache
 	checkSinkOnly    bool
@@ -589,7 +590,7 @@ func (opts hookOptions) validateSink() error {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	deadline := time.Now().Add(hookEvaluationBudget)
+	deadline := time.Now().Add(cmp.Or(opts.evaluationBudget, defaultHookEvaluationBudget))
 	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
