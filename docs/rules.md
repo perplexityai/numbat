@@ -215,8 +215,10 @@ Reading an incomplete tool payload produces a scoped evaluation error rather
 than allowing a negative check to treat its missing tail as clean. This also
 applies when replaying preview records with a byte count but no body. Rules
 can inspect the truncation flags without reading the body.
-Output redaction never changes local rule
-input; redacted exports cannot reconstruct original values during replay.
+Pre-action hooks that support enforcement share one [evaluation deadline](live-capture.md#output-and-timeouts)
+across all rules and sequence steps instead of limiting CEL cost per rule.
+Output redaction never changes local rule input; redacted exports cannot
+reconstruct original values during replay.
 Simple colon-form shell parameter operators such as `${GH_TOKEN:-}` are
 preserved, but redacted commands are not lossless shell source.
 

@@ -151,6 +151,13 @@ ten-minute default. It is a process deadline imposed by the agent, distinct from
 `--http-timeout`, which bounds one HTTP request inside numbat. Prefer file output
 plus a forwarder when delivery may take longer than the hook's deadline.
 
+For pre-action hooks that support enforcement, numbat stops starting rules
+and sequence steps four seconds after handler entry, reports each skip in
+diagnostics, and keeps earlier matches eligible to deny. This leaves six
+seconds for a default five-second HTTP request and other work on a ten-second
+callback, but only one second on Gemini. An evaluation already in progress
+can run past the deadline.
+
 Examples:
 
 ```

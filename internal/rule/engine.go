@@ -30,8 +30,17 @@ import (
 type Engine struct {
 	env               *cel.Env
 	rules             []compiledRule
+	hookDeadline      time.Time
 	usesShellCommands bool
 	usesContent       bool
+}
+
+const hookDeadlineExceeded = "evaluation skipped: hook deadline exceeded"
+
+// WithHookDeadline returns a copy that checks the deadline before each rule or sequence step.
+func (e Engine) WithHookDeadline(deadline time.Time) *Engine {
+	e.hookDeadline = deadline
+	return &e
 }
 
 // compiledRule is one compiled rule of either shape: program is set for a
@@ -56,6 +65,7 @@ type compiledExpression struct {
 type SequenceRule struct {
 	rule              Rule
 	steps             []compiledExpression
+	hookDeadline      time.Time
 	within            time.Duration // 0 = no wall-clock window
 	withinEvents      int           // 0 = no event-count window
 	maxMatches        int           // resolved, >= 1
@@ -86,6 +96,9 @@ func (s *SequenceRule) MaxMatches() int { return s.maxMatches }
 func (s *SequenceRule) EvalStep(i int, activation map[string]any) (bool, error) {
 	if i < 0 || i >= len(s.steps) {
 		return false, fmt.Errorf("rule %q: step index %d out of range", s.rule.ID, i)
+	}
+	if !s.hookDeadline.IsZero() && !time.Now().Before(s.hookDeadline) {
+		return false, fmt.Errorf("rule %q step %d: %s", s.rule.ID, i+1, hookDeadlineExceeded)
 	}
 	out, _, err := s.steps[i].program.Eval(activation)
 	if err != nil {
@@ -679,7 +692,9 @@ func (e *Engine) SequenceRules() []*SequenceRule {
 	var seqs []*SequenceRule
 	for _, c := range e.rules {
 		if c.seq != nil {
-			seqs = append(seqs, c.seq)
+			seq := *c.seq
+			seq.hookDeadline = e.hookDeadline
+			seqs = append(seqs, &seq)
 		}
 	}
 	return seqs
@@ -737,6 +752,10 @@ func (e *Engine) eval(ev model.Event) ([]Match, []EvalError, EvalDiagnostics) {
 	)
 	for _, c := range e.rules {
 		if c.seq != nil {
+			continue
+		}
+		if !e.hookDeadline.IsZero() && !time.Now().Before(e.hookDeadline) {
+			errs = append(errs, EvalError{RuleID: c.rule.ID, Message: hookDeadlineExceeded})
 			continue
 		}
 		if !activations.shellUsable && c.program.usesShellCommands && !c.program.usesShellParseFailed {

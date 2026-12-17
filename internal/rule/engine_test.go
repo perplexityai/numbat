@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/perplexityai/numbat/internal/model"
 )
@@ -119,6 +120,22 @@ func TestEngineCommandMatchWithUnusedToolInputBranch(t *testing.T) {
 	}
 	if len(matches) != 1 || !matches[0].EnforcementMatch {
 		t.Fatal("expected one enforceable command match")
+	}
+}
+
+func TestEngineHookDeadline(t *testing.T) {
+	eng := mustEngine(t, Rule{ID: "t.always", Severity: model.SeverityHigh, Expr: "true", Enforce: new(true)}, seqRule(nil))
+	expired := eng.WithHookDeadline(time.Unix(1, 0))
+	matches, failures, _ := expired.EvalDetailed(model.Event{})
+	if len(matches) != 0 || !slices.Equal(failures, []EvalError{{RuleID: "t.always", Message: "evaluation skipped: hook deadline exceeded"}}) {
+		t.Fatalf("matches=%d failures=%v", len(matches), failures)
+	}
+	if ok, err := expired.SequenceRules()[0].EvalStep(0, nil); ok || err == nil || !strings.Contains(err.Error(), `rule "seq.t" step 1: evaluation skipped: hook deadline exceeded`) {
+		t.Fatalf("step match=%v err=%v", ok, err)
+	}
+	matches, err := eng.Eval(model.Event{})
+	if err != nil || len(matches) != 1 || !matches[0].EnforcementMatch {
+		t.Fatalf("original engine: matches=%d err=%v", len(matches), err)
 	}
 }
 
