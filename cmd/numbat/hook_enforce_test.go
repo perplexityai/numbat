@@ -611,6 +611,25 @@ func TestEnforceUsesCustomDenyMessage(t *testing.T) {
 	}
 }
 
+func TestEnforceExpiredHookBudget(t *testing.T) {
+	opts := hookOptions{
+		event: "pre-tool", lifecycle: "pre-tool", agent: "claude", sourceAgent: "claude-code",
+		enforce: true, evaluationBudget: -time.Nanosecond, sel: emitSelection{findings: true},
+		noBuiltin: true, ruleDirs: multiFlag{writeEnforceRuleFile(t, criticalEnforceRule)},
+		modes: []string{"file"}, file: filepath.Join(t.TempDir(), "records.ndjson"),
+	}
+	var stdout, stderr bytes.Buffer
+	code := opts.respond(strings.NewReader(catEnvPayload), &stdout, &stderr)
+	if code != 0 || stdout.String() != "{}\n" || stderr.Len() != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	records := readHookRecords(t, opts.file)
+	const want = `rule "enforce_test.critical_block": evaluation skipped: hook deadline exceeded`
+	if len(records) != 1 || records[0]["record_type"] != output.RecordDiagnostic || !strings.Contains(fmt.Sprint(records[0]["message"]), want) {
+		t.Fatalf("expected only the skipped rule diagnostic, got %v", records)
+	}
+}
+
 func TestEnforcePersistsDenyDecision(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	dir := writeEnforceRuleFile(t, criticalEnforceRule)
