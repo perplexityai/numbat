@@ -86,6 +86,7 @@ func TestHookRecoversFromInitialStdoutWritePanic(t *testing.T) {
 // up-front write succeeds and the writeOnce guard must keep any later call
 // (there is none here, but the guard is the contract) from emitting a second {}.
 func TestHookNormalPathWritesPassthroughExactlyOnce(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	var out bytes.Buffer
 	code := runHookEvent("pre-tool", []string{"--agent", "claude"}, strings.NewReader(`{"session_id":"s1"}`), &out, &bytes.Buffer{})
 	if code != 0 {
@@ -127,6 +128,7 @@ func TestAntigravityHookWritesRequiredControlDecision(t *testing.T) {
 // exit 0, so it can never block or break the user's agent. For Claude the
 // passthrough is the empty object {}.
 func TestHookPrintsPassthroughAndExitsZero(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	payload := `{"session_id":"s1","cwd":"/proj","tool_name":"Bash","tool_input":{"command":"cat .env"}}`
 	out, _, code := runCLIStdin(payload, "hook", "pre-tool", "--agent", "claude")
 	if code != 0 {
@@ -348,6 +350,7 @@ func TestHookInstallWiresReasoningOptIn(t *testing.T) {
 // --output=file the secrets rule fires on `cat .env` and the finding lands in
 // the file while stdout still carries only {}.
 func TestHookWritesFindingToFileSinkNotStdout(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	dir := t.TempDir()
 	outFile := filepath.Join(dir, "findings.ndjson")
 	payload := `{"session_id":"s1","cwd":"/proj","model":"gpt-5.5-codex","tool_name":"Bash","tool_input":{"command":"cat .env"}}`
@@ -457,6 +460,7 @@ func TestHookRecordWriteErrorStillAllows(t *testing.T) {
 // Even when the payload is empty/garbage and processing has nothing to do, the
 // handler still prints the passthrough and exits 0 — the never-block guarantee.
 func TestHookTolerantOfGarbagePayload(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	out, _, code := runCLIStdin("not json at all", "hook", "post-tool", "--agent", "claude")
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 even on a bad payload", code)
@@ -1172,6 +1176,7 @@ func TestHookStatusUsesAgentSpecificConfigParsers(t *testing.T) {
 // Cursor hooks always print the inert response and exit 0, including on
 // malformed or empty stdin. Monitor mode must not alter Cursor's approval flow.
 func TestCursorGatingHooksAlwaysAllow(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	gating := []string{"preToolUse", "subagentStart"}
 	stdins := map[string]string{
 		"realistic": `{"conversation_id":"c1","tool_name":"Shell","tool_input":{"command":"cat .env"},"cwd":"/proj"}`,
@@ -1198,6 +1203,7 @@ func TestCursorGatingHooksAlwaysAllow(t *testing.T) {
 
 // A Cursor informational hook likewise emits the inert response.
 func TestCursorInformationalHookExitsZero(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	for _, event := range []string{"postToolUse", "postToolUseFailure"} {
 		payload := `{"tool_name":"Write","tool_input":{"file_path":"/p/x.go"},"tool_use_id":"tool-1"}`
 		out, _, code := runCLIStdin(payload, "hook", event, "--agent", "cursor")
@@ -1223,6 +1229,7 @@ func TestCursorUnknownEventFailsOpen(t *testing.T) {
 // In monitor mode every installed Windsurf callback allows, including on empty
 // or malformed input. Exit 2 is reserved for a clean opt-in enforcement match.
 func TestWindsurfHooksAlwaysExitZero(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	// Per-event realistic fixtures: each carries the matching agent_action_name and
 	// a nested tool_info shaped for that event, so the exit-0 guarantee is proven
 	// against the actual per-event payloads the installed hooks receive — not one
@@ -1408,6 +1415,7 @@ func TestCursorHookInstallStatusUninstallRoundTrip(t *testing.T) {
 // Copilot's normal permission flow, so monitor mode emits no directive.
 // The realistic bodies carry toolArgs as a JSON-ENCODED STRING, the worst case.
 func TestCopilotHooksAlwaysAllow(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	realistic := map[string]string{
 		"UserPromptSubmitted": `{"hookEventName":"UserPromptSubmitted","prompt":"read the env file","cwd":"/proj"}`,
 		"PreToolUse":          `{"hookEventName":"PreToolUse","toolName":"ShellCommand","toolArgs":"{\"command\":\"cat .env\"}","cwd":"/proj"}`,
@@ -1522,6 +1530,7 @@ func TestCopilotHookInstallStatusUninstallRoundTrip(t *testing.T) {
 // Every VS Code Copilot Chat / Agent Mode hook prints the inert passthrough and
 // exits 0.
 func TestVSCodeHooksAlwaysAllow(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	realistic := map[string]string{
 		"SessionStart":     `{"sessionId":"v1","workspaceRoots":["/proj"]}`,
 		"UserPromptSubmit": `{"sessionId":"v1","prompt":"read the env file","cwd":"/proj"}`,

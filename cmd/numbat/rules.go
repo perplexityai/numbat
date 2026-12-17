@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ func loadRuleSources(rulesDirs []string, noBuiltin bool) ([]rule.Source, error) 
 		}
 	}
 	var operatorSources []rule.Source
+	firstPath := map[string]string{}
 	for _, dir := range rulesDirs {
 		info, err := os.Stat(dir)
 		if err != nil {
@@ -129,9 +131,35 @@ func loadRuleSources(rulesDirs []string, noBuiltin bool) ([]rule.Source, error) 
 		for i := range userSources {
 			userSources[i].Path = filepath.Join(dir, userSources[i].Path)
 		}
-		operatorSources = append(operatorSources, userSources...)
+		for source := range slices.Values(userSources) {
+			if len(source.Rules) != 1 {
+				operatorSources = append(operatorSources, source)
+				continue
+			}
+			id := source.Rules[0].ID
+			prev, seen := firstPath[id]
+			if seen && sameFile(prev, source.Path) {
+				continue
+			}
+			if !seen {
+				firstPath[id] = source.Path
+			}
+			operatorSources = append(operatorSources, source)
+		}
 	}
 	return overlayRuleSources(builtins, operatorSources)
+}
+
+func sameFile(a, b string) bool {
+	infoA, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 // overlayRuleSources applies the one intentional precedence boundary in rule
@@ -366,7 +394,7 @@ func runRulesTest(args []string, stdout, stderr io.Writer) int {
 		return runRulesTestJSON(eng, f, stdout, stderr, *requireMatch, *expectNone, expect)
 	}
 
-	matched, matchedRules, evalErr := evalFixture(eng, f, stdout)
+	matched, matchedRules, evalErr := evalFixture(eng, f, stdout, stderr)
 	if evalErr != nil {
 		fmt.Fprintln(stderr, evalErr.Error())
 		return 1
@@ -392,7 +420,7 @@ func runRulesTest(args []string, stdout, stderr io.Writer) int {
 // in line order, and a completed chain prints the same rule_id\tevent_id
 // shape, citing the event that completed the chain — so a positive sequence
 // fixture is checked exactly like a single-event one.
-func evalFixture(eng *rule.Engine, r io.Reader, out io.Writer) (int, map[string]int, error) {
+func evalFixture(eng *rule.Engine, r io.Reader, out, stderr io.Writer) (int, map[string]int, error) {
 	var tracker *sequence.Tracker
 	if seqs := eng.SequenceRules(); len(seqs) > 0 {
 		tracker = sequence.NewTracker(seqs, sequence.DefaultConfig())
@@ -417,7 +445,8 @@ func evalFixture(eng *rule.Engine, r io.Reader, out io.Writer) (int, map[string]
 			return matched, matchedRules, fmt.Errorf("fixture line %d: %w", line, err)
 		}
 		matches, err := eng.Eval(ev)
-		if err != nil {
+		unusable := err
+		if err != nil && !rule.IsShellAnalysisUnusable(err) {
 			return matched, matchedRules, fmt.Errorf("fixture line %d: %w", line, err)
 		}
 		for _, m := range matches {
@@ -429,8 +458,11 @@ func evalFixture(eng *rule.Engine, r io.Reader, out io.Writer) (int, map[string]
 		}
 		if tracker != nil {
 			observation, err := tracker.Observe(ev)
-			if err != nil {
+			if err != nil && !rule.IsShellAnalysisUnusable(err) {
 				return matched, matchedRules, fmt.Errorf("fixture line %d: %w", line, err)
+			}
+			if err != nil {
+				unusable = err
 			}
 			for _, c := range observation.Findings {
 				matched++
@@ -439,6 +471,9 @@ func evalFixture(eng *rule.Engine, r io.Reader, out io.Writer) (int, map[string]
 					return matched, matchedRules, fmt.Errorf("write match: %w", err)
 				}
 			}
+		}
+		if unusable != nil {
+			fmt.Fprintf(stderr, "fixture line %d: %v; rules that read shell_commands without shell_parse_failed are not evaluated on this event\n", line, unusable)
 		}
 	}
 	if err := sc.Err(); err != nil {

@@ -13,14 +13,15 @@ func TestStringMasksKnownTokens(t *testing.T) {
 		"xoxb-123456789012-abcdefABCDEF",
 		"sk-abcdefghijklmnopqrstuvwxyz0123",
 		"-----BEGIN RSA PRIVATE KEY-----",
+		"jina_0123456789abcdef0123456789abcdefXYZexampleXYZexample_example-000",
+		"ytct-0123-0123456789abcdef0123456789abcdef",
+		"ctxt_secret_0123456789abcdef0123456789abcdef",
+		"rv_0123456789abcdefABCDEF012345678_012exampleX",
+		"cfut_0123456789abcdefABCDEF0123456789exampleX01234567",
 	}
 	for _, c := range cases {
-		got := String("value: " + c)
-		if strings.Contains(got, c) {
-			t.Fatalf("token not masked: %q -> %q", c, got)
-		}
-		if !strings.Contains(got, Mask) {
-			t.Fatalf("mask absent for %q -> %q", c, got)
+		if got, want := String("value: "+c), "value: "+Mask; got != want {
+			t.Fatalf("String(%q) = %q, want %q", "value: "+c, got, want)
 		}
 	}
 }
