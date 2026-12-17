@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,46 @@ import (
 	internalhook "github.com/perplexityai/numbat/internal/hook"
 	"github.com/perplexityai/numbat/internal/model"
 )
+
+// BenchmarkHookLongCommand runs with go test ./cmd/numbat -run '^$' -bench BenchmarkHookLongCommand -benchtime=1x.
+func BenchmarkHookLongCommand(b *testing.B) {
+	payload := `{"session_id":"s1","cwd":"/proj","tool_name":"Bash","tool_input":{"command":"` + strings.Repeat("a", 3_900_000) + `"}}`
+	benchmark := func(b *testing.B, extra ...string) {
+		dir := b.TempDir()
+		args := []string{"--agent", "claude", "--enforce", "--output", "file", "--output-file", filepath.Join(dir, "records.ndjson"), "--state-db", filepath.Join(dir, "state.db")}
+		args = append(args, extra...)
+		for b.Loop() {
+			var stdout, stderr bytes.Buffer
+			code := runHookEvent("pre-tool", args, strings.NewReader(payload), &stdout, &stderr)
+			if code != 0 || stdout.String() != "{}\n" || stderr.Len() != 0 {
+				b.Fatalf("hook exit %d: stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+		}
+	}
+	b.Run("builtin", func(b *testing.B) { benchmark(b) })
+	b.Run("mixed40", func(b *testing.B) {
+		dir := b.TempDir()
+		var patterns []string
+		for n := range slices.Values([]int{152, 250, 350, 450, 635}) {
+			patterns = append(patterns, `event.command.matches("(?i)`+strings.Repeat("z", n-4)+`")`)
+		}
+		for i := range 40 {
+			rule := fmt.Sprintf(`id: bench.command%d
+version: "1.0"
+title: Long command
+enabled: true
+enforce: true
+severity: high
+expr: |-
+  (event.event_type == "command.exec" && (%s)) || (event.event_type == "file.write" && event.tool_input.contains("marker"))
+`, i, strings.Join(patterns, " || "))
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.yaml", i)), []byte(rule), 0o600); err != nil {
+				b.Fatal(err)
+			}
+		}
+		benchmark(b, "--no-builtin-rules", "--rules-dir", dir)
+	})
+}
 
 // panicWriter panics on its first Write, used to force a panic deep inside the
 // hook processing path (the first diagnostic write) so the recover guard can be

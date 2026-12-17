@@ -37,6 +37,8 @@ import (
 // long-running collector retain their 30-second default.
 const defaultHookHTTPTimeout = 5 * time.Second
 
+const defaultHookEvaluationBudget = 4 * time.Second
+
 // noDecisionMessage is the only enforce-mode failure detail written to the
 // invoking host. Once open, the operator-facing record sink carries available
 // diagnostics.
@@ -573,6 +575,7 @@ type hookOptions struct {
 	ruleDirs         multiFlag
 	noBuiltin        bool
 	enforce          bool
+	evaluationBudget time.Duration
 	visitFlags       *flag.FlagSet
 	engines          *hookEngineCache
 	checkSinkOnly    bool
@@ -587,6 +590,10 @@ func (opts hookOptions) validateSink() error {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
+	if opts.evaluationBudget == 0 {
+		opts.evaluationBudget = defaultHookEvaluationBudget
+	}
+	deadline := time.Now().Add(opts.evaluationBudget)
 	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
@@ -670,6 +677,10 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	if err != nil {
 		return false, "", "", closeWithDiagnostic(err)
 	}
+	eligible := hook.EnforceEligible(agent, event, lc)
+	if eligible && eng != nil {
+		eng = eng.WithHookDeadline(deadline)
+	}
 	// Hook processes are short-lived, so sequence windows use the shared state
 	// database. Unavailable state skips sequence rules; it must not disable an
 	// otherwise clean stateless deny.
@@ -709,7 +720,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	// observe-only. Unavailable sequence state still permits a clean stateless
 	// match to block, while sequence rules are skipped.
 	var dec *pipeline.EnforceDecision
-	if hook.EnforceEligible(agent, event, lc) && (opts.sel.findings || opts.enforce) {
+	if eligible && (opts.sel.findings || opts.enforce) {
 		dec = &pipeline.EnforceDecision{ObserveOnly: !opts.enforce || decodeErr != nil}
 	}
 	var indicators *output.IndicatorAccumulator

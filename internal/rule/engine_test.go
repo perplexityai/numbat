@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/perplexityai/numbat/internal/model"
 )
@@ -89,20 +90,52 @@ func TestEngineContentSeesBeyondPreview(t *testing.T) {
 	}
 }
 
-func TestEngineContentCostLimit(t *testing.T) {
+func TestEngineContentMatchesAtMaxBytes(t *testing.T) {
 	eng := mustEngine(t, Rule{
-		ID:       "t.content_cost",
+		ID:       "t.content_max",
 		Severity: model.SeverityHigh,
 		Expr:     `event.content.matches("` + strings.Repeat("x", 500) + `")`,
 	})
 	var ev model.Event
-	ev.SetContent(strings.Repeat("y", model.ContentMaxBytes), true)
+	ev.SetContent(strings.Repeat("y", model.ContentMaxBytes-500)+strings.Repeat("x", 500), true)
 	matches, err := eng.Eval(ev)
-	if err == nil || !strings.Contains(err.Error(), "evaluation failed") {
-		t.Fatalf("Eval error = %v, want bounded content evaluation failure", err)
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("matches=%d err=%v, want one content match", len(matches), err)
 	}
-	if len(matches) != 0 {
-		t.Fatalf("matches = %+v, want none", matches)
+}
+
+func TestEngineCommandMatchWithUnusedToolInputBranch(t *testing.T) {
+	pattern := strings.Repeat("x", 500)
+	eng := mustEngine(t, Rule{
+		ID:       "t.mixed_command",
+		Severity: model.SeverityHigh,
+		Enforce:  new(true),
+		Expr: `(event.event_type == "command.exec" && event.command.matches("` + pattern + `")) ||
+		           (event.event_type == "file.write" && event.tool_input.contains("marker"))`,
+	})
+	ev := model.Event{EventType: model.EventCommandExec, Command: strings.Repeat("y", 1<<20) + pattern}
+	matches, err := eng.Eval(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || !matches[0].EnforcementMatch {
+		t.Fatal("expected one enforceable command match")
+	}
+}
+
+func TestEngineHookDeadline(t *testing.T) {
+	eng := mustEngine(t, Rule{ID: "t.always", Severity: model.SeverityHigh, Expr: "true", Enforce: new(true)}, seqRule(nil))
+	expired := eng.WithHookDeadline(time.Unix(1, 0))
+	matches, failures, _ := expired.EvalDetailed(model.Event{})
+	if len(matches) != 0 || !slices.Equal(failures, []EvalError{{RuleID: "t.always", Message: "evaluation skipped: hook deadline exceeded"}}) {
+		t.Fatalf("matches=%d failures=%v", len(matches), failures)
+	}
+	if ok, err := expired.SequenceRules()[0].EvalStep(0, nil); ok || err == nil || !strings.Contains(err.Error(), `rule "seq.t" step 1: evaluation skipped: hook deadline exceeded`) {
+		t.Fatalf("step match=%v err=%v", ok, err)
+	}
+	matches, err := eng.Eval(model.Event{})
+	if err != nil || len(matches) != 1 || !matches[0].EnforcementMatch {
+		t.Fatalf("original engine: matches=%d err=%v", len(matches), err)
 	}
 }
 
