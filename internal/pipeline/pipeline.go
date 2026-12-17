@@ -8,6 +8,7 @@ package pipeline
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -306,8 +307,10 @@ func (p *Pipeline) emitFinding(f model.Finding) bool {
 	return true
 }
 
+// EmitRemote writes the findings held back because only a remote ssh command
+// matched.
 func (p *Pipeline) EmitRemote() {
-	for _, f := range p.remote {
+	for f := range slices.Values(p.remote) {
 		p.emitFinding(f)
 	}
 }

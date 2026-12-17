@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/google/cel-go/common/types"
@@ -73,7 +74,7 @@ func prepareActivations(adapter types.Adapter, ev model.Event, needShellCommands
 	detection[shellCommandsVariable] = shellCommandList(adapter, analysis.commands)
 	detection[shellParseFailedVariable] = !analysis.usable
 	var remote []map[string]any
-	for _, commands := range analysis.remote {
+	for commands := range slices.Values(analysis.remote) {
 		activation := maps.Clone(detection)
 		activation[shellCommandsVariable] = shellCommandList(adapter, commands)
 		remote = append(remote, activation)

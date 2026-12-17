@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -867,12 +868,12 @@ func TestHookRemoteSSHFindingNeverDenies(t *testing.T) {
 		"gh.yaml":      "id: test.gh\nversion: \"1\"\ntitle: gh\nseverity: critical\nenforce: true\nexpr: shell_commands.exists(c, c.name == \"gh\")\n",
 		"ssh.yaml":     "id: test.ssh\nversion: \"1\"\ntitle: ssh\nseverity: low\nexpr: shell_commands.exists(c, c.name == \"ssh\")\n",
 	})
-	for _, tc := range []struct {
+	for tc := range slices.Values([]struct {
 		command, decision, records string
 	}{
 		{"ssh host.example gh repo fork example/project", model.EnforcementDecisionNoOverride, "[test.ssh enforcement test.gh]"},
 		{"cat .env; ssh host.example gh repo fork example/project", model.EnforcementDecisionDeny, "[enforce_test.critical_block test.ssh enforcement]"},
-	} {
+	}) {
 		outFile := filepath.Join(t.TempDir(), "records.ndjson")
 		payload := fmt.Sprintf(`{"session_id":"s1","cwd":"/repo","tool_name":"Bash","tool_input":{"command":%q}}`, tc.command)
 		out, errb, code := runCLIStdin(payload, "hook", "pre-tool", "--agent", "claude", "--enforce", "--no-builtin-rules",
@@ -882,7 +883,7 @@ func TestHookRemoteSSHFindingNeverDenies(t *testing.T) {
 		}
 		records := readHookRecords(t, outFile)
 		var got, ruleIDs, findingIDs []any
-		for _, record := range records {
+		for record := range slices.Values(records) {
 			if record["record_type"] == output.RecordEnforcement {
 				got = append(got, "enforcement")
 				break
@@ -891,7 +892,7 @@ func TestHookRemoteSSHFindingNeverDenies(t *testing.T) {
 			ruleIDs = append(ruleIDs, record["rule_id"])
 			findingIDs = append(findingIDs, record["finding_id"])
 		}
-		for _, record := range records[len(got):] {
+		for record := range slices.Values(records[len(got):]) {
 			got = append(got, record["rule_id"])
 		}
 		decision := enforcementRecord(t, records)
