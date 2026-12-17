@@ -302,6 +302,7 @@ boundary.
 - Amp plugin API: <https://ampcode.com/manual/plugin-api>
 - Auggie hooks: <https://docs.augmentcode.com/cli/hooks>
 - Kiro hooks: <https://kiro.dev/docs/hooks/>
+- [Kiro built-in tools](https://kiro.dev/docs/tools/): `PreToolUse` maps `fs_append` to file writes, `delete_file` to file deletes, `execute_pwsh` to command execution, and `web_fetch` and `remote_web_search` to network indicators. Search queries populate the preview, not the URL.
 - Kiro global hooks release: <https://kiro.dev/changelog/cli/2-13/>
 - Kiro IDE global hooks release: <https://kiro.dev/changelog/ide/1-0-182/>
 - Goose Open Plugins hooks: <https://goose-docs.ai/docs/guides/context-engineering/hooks/>

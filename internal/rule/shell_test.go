@@ -1545,6 +1545,25 @@ func TestAnalyzePowerShellShadowingAndInvokeExpression(t *testing.T) {
 	})
 }
 
+func TestKiroPowerShellDialect(t *testing.T) {
+	for _, tc := range []struct {
+		agent, tool, want string
+	}{
+		{model.AgentKiro, "execute_pwsh", "powershell"},
+		{model.AgentKiro, "execute_bash", "posix"},
+		{model.AgentClaudeCode, "execute_pwsh", "posix"},
+	} {
+		ev := model.Event{SourceAgent: tc.agent, ToolName: tc.tool, Command: "echo hello"}
+		commands, usable, err := analyzeEventShellCommands(ev)
+		if err != nil || !usable || len(commands) != 1 {
+			t.Fatalf("%s/%s: commands=%+v usable=%v err=%v", tc.agent, tc.tool, commands, usable, err)
+		}
+		if got := commands[0].Dialect; got != tc.want {
+			t.Errorf("%s/%s: dialect = %q, want %q", tc.agent, tc.tool, got, tc.want)
+		}
+	}
+}
+
 func TestAnalyzeEventShellCommandsUsesExplicitToolDialect(t *testing.T) {
 	t.Parallel()
 	commands, usable, err := analyzeEventShellCommands(model.Event{

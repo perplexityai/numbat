@@ -225,7 +225,11 @@ func analyzeEventShellCommands(ev model.Event) ([]ShellCommand, bool, error) {
 }
 
 func analyzeEventShellCommandsDetailed(ev model.Event) shellAnalysis {
-	return analyzeShellCommandsDetailed(ev.Command, commandDialectHint(ev.ToolName))
+	dialect := commandDialectHint(ev.ToolName)
+	if ev.SourceAgent == model.AgentKiro && strings.EqualFold(ev.ToolName, "execute_pwsh") {
+		dialect = dialectPowerShell
+	}
+	return analyzeShellCommandsDetailed(ev.Command, dialect)
 }
 
 func analyzeShellCommandsAs(source string, dialect commandDialect) ([]ShellCommand, bool, error) {
