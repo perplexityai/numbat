@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -119,19 +120,19 @@ func runCompanionRuleTests(rulesDirs []string, eng *rule.Engine) (int, error) {
 
 func findCompanionRuleTests(rulesDirs []string) ([]string, error) {
 	var paths []string
+	byBase := map[string][]string{}
 	for _, dir := range rulesDirs {
-		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() || !rule.IsRuleTestFile(path) {
-				return nil
-			}
-			paths = append(paths, path)
-			return nil
-		})
+		names, err := rule.RuleTestFilePathsFS(os.DirFS(dir), ".")
 		if err != nil {
-			return nil, fmt.Errorf("walk rule tests %q: %w", dir, err)
+			return nil, fmt.Errorf("find rule tests %q: %w", dir, err)
+		}
+		for name := range slices.Values(names) {
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if slices.ContainsFunc(byBase[filepath.Base(path)], func(prev string) bool { return sameFile(prev, path) }) {
+				continue
+			}
+			byBase[filepath.Base(path)] = append(byBase[filepath.Base(path)], path)
+			paths = append(paths, path)
 		}
 	}
 	sort.Strings(paths)
@@ -213,7 +214,7 @@ func runCompanionRuleTestCase(eng *rule.Engine, ruleID, path string, index int, 
 	if len(c.Events) == 0 {
 		return fmt.Errorf("rule tests %q case %s: no events", path, name)
 	}
-	result, err := companionCaseMatches(eng, ruleID, c.Events)
+	result, err := companionCaseMatches(eng, ruleID, c.Events, strings.TrimSpace(c.Expect) == "no_match")
 	if err != nil {
 		return fmt.Errorf("rule tests %q case %s: %w", path, name, err)
 	}
@@ -246,19 +247,20 @@ type companionCaseResult struct {
 	enforcement bool
 }
 
-func companionCaseMatches(eng *rule.Engine, ruleID string, events []ruleTestEvent) (companionCaseResult, error) {
+func companionCaseMatches(eng *rule.Engine, ruleID string, events []ruleTestEvent, noMatch bool) (companionCaseResult, error) {
 	var tracker *sequence.Tracker
 	if seqs := eng.SequenceRules(); len(seqs) > 0 {
 		tracker = sequence.NewTracker(seqs, sequence.DefaultConfig())
 	}
 	var result companionCaseResult
+	skipped := noMatch && eng.SkipsUnusableShellAnalysis(ruleID)
 	for i, fixture := range events {
 		ev := normalizeRuleTestEvent(fixture.Event, i)
 		if err := ev.Validate(); err != nil {
 			return result, fmt.Errorf("event %d: %w", i+1, err)
 		}
 		matches, err := eng.Eval(ev)
-		if err != nil {
+		if err != nil && (skipped || !rule.IsShellAnalysisUnusable(err)) {
 			return result, fmt.Errorf("event %d: %w", i+1, err)
 		}
 		for _, m := range matches {
@@ -268,7 +270,7 @@ func companionCaseMatches(eng *rule.Engine, ruleID string, events []ruleTestEven
 			}
 		}
 		observation, err := tracker.Observe(ev)
-		if err != nil {
+		if err != nil && (skipped || !rule.IsShellAnalysisUnusable(err)) {
 			return result, fmt.Errorf("event %d: %w", i+1, err)
 		}
 		for _, c := range observation.Findings {

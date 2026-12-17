@@ -184,10 +184,17 @@ func inferCommandDialect(source string) commandDialect {
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			// These prefixes are not sufficient to distinguish shell dialects.
-			if _, err := parseShell(source); err == nil {
-				return dialectPOSIX
+			file, err := parseShell(source)
+			if err != nil {
+				return dialectPowerShell
 			}
-			return dialectPowerShell
+			// Zsh also accepts while (...) { ... }; preserve PowerShell inference for that form.
+			if len(file.Stmts) > 0 {
+				if loop, ok := file.Stmts[0].Cmd.(*syntax.WhileClause); ok && loop.Braces {
+					return dialectPowerShell
+				}
+			}
+			return dialectPOSIX
 		}
 	}
 	for _, prefix := range []string{
