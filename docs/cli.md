@@ -632,6 +632,21 @@ below.
                              detects but never blocks.
                              A relevant numbat error, panic, or uncertain match
                              suppresses its deny response.
+--stream                     handle each stdin line as one EVENT payload and
+                             write one response line per input line, in
+                             order, as separate invocations would. Payloads
+                             are single-line JSON. In monitor mode, one-shot
+                             invocations write passthrough before observation.
+                             A stream buffers it until hook processing and
+                             sink delivery finish for that payload.
+                             Compiled rules are reused until a rule file under
+                             a --rules-dir changes content, mode, size, or
+                             modification time. Updated rules can be reused
+                             on the next payload. If a path cannot be read,
+                             numbat retries loading it on every payload. A
+                             caller that abandons a response must restart
+                             the process. Unavailable for agents with
+                             exit-code denials.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;
@@ -649,7 +664,10 @@ On `numbat hook`, stdout is reserved for the agent's control response, so
 monitor-mode `--output=stdout` records are written to **stderr** instead.
 Enforce mode requires `--emit findings` (or `all`) and a `file` and/or `http`
 sink; stdout output is rejected so operator findings cannot enter the agent's
-control channel. After that sink opens, enforce-mode diagnostics are emitted as
+control channel. Invalid sink settings are reported on stderr. A one-shot hook
+returns passthrough and exits with `0`; `--stream` exits with `1` before
+reading stdin. Validation does not open the output file
+or send HTTP requests. After the sink opens, enforce-mode diagnostics are emitted as
 records on it even when only findings were selected; decision failures return
 only a generic message on hook stderr. For durable capture use
 `--output=file`; repeat `--output file --output http` only when you also want a
@@ -949,3 +967,6 @@ above document additional scan and timeline conditions.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's
   deny contract uses exit code 2.
+  With `--stream` it returns `1` for rules that fail to load or compile at
+  startup, a failed payload read or response write, an agent with exit-code
+  denials, and, after answering, a payload whose handling panicked.

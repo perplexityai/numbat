@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -43,10 +45,12 @@ func printHTTPAuthEnvHelp(w io.Writer, liveIntegration bool) {
 
 // sinkConfig is the parsed --output* flag set, validated by buildSink.
 type sinkConfig struct {
+	validateOnly  bool
 	modes         []string
 	defaultMode   string
 	file          string
 	httpURL       string
+	httpClient    *http.Client
 	httpBatch     int
 	httpMaxBuffer int
 	httpTimeout   time.Duration
@@ -152,6 +156,7 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 		auth.TimestampHeader = cfg.httpTSHeader
 		httpSink, err = output.NewHTTPSink(output.HTTPConfig{
 			URL:            cfg.httpURL,
+			HTTPClient:     cfg.httpClient,
 			Auth:           auth,
 			Timeout:        cfg.httpTimeout,
 			BatchSize:      cfg.httpBatch,
@@ -165,6 +170,16 @@ func buildSink(cfg sinkConfig, stdout io.Writer) (output.Sink, error) {
 		}
 	}
 
+	if cfg.validateOnly && sel.file {
+		info, err := os.Lstat(cfg.file)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("--output-file: %w", err)
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			return nil, errors.New("--output-file must name a regular file")
+		}
+		return nil, nil
+	}
 	var sinks []output.Sink
 	if sel.file {
 		if cfg.appendFile {

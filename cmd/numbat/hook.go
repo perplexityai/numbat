@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,8 +10,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +61,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func hookUsage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   numbat hook EVENT --agent NAME [output flags]  handle one live integration callback
+  numbat hook EVENT --agent NAME --stream        handle one callback per stdin line
   numbat hook install --agent NAME|all           install numbat's live integrations
   numbat hook uninstall --agent NAME|all         remove numbat-owned live integrations
   numbat hook status [--agent NAME|all]          inspect numbat-owned configuration
@@ -105,6 +112,7 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	// Stable installer provenance; accepted but inert at runtime.
 	_ = fs.String("installed-by", "", "provenance marker set by hook install (ignored at runtime)")
 	stateDB := fs.String("state-db", "", "bbolt file holding live sequence-window state (default $HOME/.numbat/state.db)")
+	streamFlag := fs.Bool("stream", false, "handle each stdin line as one EVENT payload and write one response line per input line")
 	// Enforcement blocks only a rule marked enforce=true after its decision path
 	// completes cleanly. Unavailable correlation state affects sequence rules only.
 	enforceFlag := fs.Bool("enforce", false, "enforce mode: deny supported pre-action requests when a rule marked enforce=true matches (opt-in; default is monitor: detection-only, never blocks)")
@@ -166,43 +174,15 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		fs.Usage()
 		return 0
 	}
-
-	// At most one control response may reach stdout; Kiro's successful response
-	// is intentionally empty. committed covers returned partial writes;
-	// denyAttempted also covers a writer that panics mid-deny.
-	dw := &dirtyWriter{w: stdout}
-	denyAttempted := false
-	writeFallback := func() {
-		if !dw.committed && !denyAttempted {
-			writePassthrough(*agentFlag, lc, dw)
-		}
+	if *streamFlag && hook.DenyUsesExitCode(*agentFlag) {
+		fmt.Fprintf(stderr, "hook: --stream does not support --agent %s\n", *agentFlag)
+		return 1
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			// Retry only while stdout is known clean; never append allow to a deny.
-			func() {
-				defer func() { _ = recover() }()
-				writeFallback()
-			}()
-			func() {
-				defer func() { _ = recover() }()
-				if *enforceFlag {
-					fmt.Fprintln(stderr, noDecisionMessage)
-				} else {
-					fmt.Fprintf(stderr, "hook: recovered from panic (%T)\n", r)
-				}
-			}()
-		}
-	}()
-
-	// Monitor mode can write its passthrough before observation. Hosts may still
-	// wait for the process to exit, but a later panic cannot remove a required
-	// response. Kiro intentionally uses an empty success stream.
-	if !*enforceFlag {
-		writeFallback()
-	}
-
-	deny, reason, denyAgent, err := handleHook(event, lc, *agentFlag, sourceAgent, stdin, stderr, hookOptions{
+	opts := hookOptions{
+		event:            event,
+		lifecycle:        lc,
+		agent:            *agentFlag,
+		sourceAgent:      sourceAgent,
 		caseID:           *caseID,
 		sel:              sel,
 		content:          content,
@@ -224,9 +204,106 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		noBuiltin:        rf.noBuiltin,
 		enforce:          *enforceFlag,
 		visitFlags:       fs,
-	})
+	}
+	if !*streamFlag {
+		return opts.respond(stdin, stdout, stderr)
+	}
+	if err := opts.validateSink(); err != nil {
+		fmt.Fprintf(stderr, "hook: %v\n", err)
+		return 1
+	}
+	opts.engines = &hookEngineCache{}
+	if opts.httpURL != "" {
+		transport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
+		defer opts.httpClient.CloseIdleConnections()
+	}
+	if _, err := opts.engine(); err != nil {
+		if opts.enforce {
+			fmt.Fprintln(stderr, noDecisionMessage)
+		} else {
+			fmt.Fprintf(stderr, "hook: %v\n", err)
+		}
+		return 1
+	}
+	frames := bufio.NewReaderSize(stdin, maxHookStdin+1)
+	oversized := false
+	for {
+		frame, err := frames.ReadSlice('\n')
+		if err == io.EOF && len(frame) == 0 {
+			return 0
+		}
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+			fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+			return 1
+		}
+		if !oversized {
+			var response bytes.Buffer
+			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
+			if _, err := stdout.Write(response.Bytes()); err != nil {
+				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
+				return 1
+			}
+			if code != 0 {
+				return code
+			}
+		}
+		oversized = err == bufio.ErrBufferFull
+	}
+}
+
+func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	// At most one control response may reach stdout; Kiro's successful response
+	// is intentionally empty. committed covers returned partial writes;
+	// denyAttempted also covers a writer that panics mid-deny.
+	dw := &dirtyWriter{w: stdout}
+	denyAttempted := false
+	writeFallback := func() {
+		if !dw.committed && !denyAttempted {
+			writePassthrough(opts.agent, opts.lifecycle, dw)
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if opts.engines != nil {
+				code = 1
+			}
+			// Retry only while stdout is known clean; never append allow to a deny.
+			func() {
+				defer func() { _ = recover() }()
+				writeFallback()
+			}()
+			func() {
+				defer func() { _ = recover() }()
+				if opts.enforce {
+					fmt.Fprintln(stderr, noDecisionMessage)
+				} else {
+					fmt.Fprintf(stderr, "hook: recovered from panic (%T)\n", r)
+				}
+			}()
+		}
+	}()
+
+	// Monitor mode can write its passthrough before observation. Hosts may still
+	// wait for the process to exit, but a later panic cannot remove a required
+	// response. Kiro intentionally uses an empty success stream.
+	if !opts.enforce {
+		writeFallback()
+	}
+
+	if opts.engines == nil && opts.enforce {
+		if err := opts.validateSink(); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", noDecisionMessage, err)
+			writeFallback()
+			return 0
+		}
+	}
+	deny, reason, denyAgent, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, stdin, stderr, opts)
 	if err != nil {
-		if *enforceFlag {
+		if opts.enforce {
 			fmt.Fprintln(stderr, noDecisionMessage)
 		} else {
 			fmt.Fprintf(stderr, "hook: %v\n", err)
@@ -235,14 +312,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 
 	// A clean enforce decision is the only path that attempts a deny. Claim the
 	// stream before Write so a panic cannot splice a trailing allow object onto it.
-	if *enforceFlag && err == nil && deny && !dw.committed {
+	if opts.enforce && err == nil && deny && !dw.committed {
 		if b, ok := denyBytes(denyAgent, reason); ok {
 			denyAttempted = true
 			n, werr := dw.Write(b)
 			if werr != nil || n != len(b) {
 				fmt.Fprintln(stderr, noDecisionMessage)
 			}
-		} else if hook.DenyUsesExitCode(*agentFlag) {
+		} else if hook.DenyUsesExitCode(opts.agent) {
 			denyAttempted = true
 			line := []byte(reason + "\n")
 			if n, werr := stderr.Write(line); werr == nil && n == len(line) {
@@ -259,6 +336,10 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 
 // hookOptions carries the parsed live-handler settings.
 type hookOptions struct {
+	event            string
+	lifecycle        hook.Lifecycle
+	agent            string
+	sourceAgent      string
 	caseID           string
 	sel              emitSelection
 	content          contentMode
@@ -269,6 +350,7 @@ type hookOptions struct {
 	modes            []string
 	file             string
 	httpURL          string
+	httpClient       *http.Client
 	httpBatch        int
 	httpTO           time.Duration
 	httpAuth         string
@@ -280,6 +362,14 @@ type hookOptions struct {
 	noBuiltin        bool
 	enforce          bool
 	visitFlags       *flag.FlagSet
+	engines          *hookEngineCache
+	checkSinkOnly    bool
+}
+
+func (opts hookOptions) validateSink() error {
+	opts.checkSinkOnly = true
+	_, _, _, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, nil, io.Discard, opts)
+	return err
 }
 
 // handleHook maps one payload through the shared pipeline. A deny is returned
@@ -307,10 +397,12 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		return false, "", "", err
 	}
 	sink, err := buildSink(sinkConfig{
+		validateOnly:  opts.checkSinkOnly,
 		modes:         opts.modes,
 		defaultMode:   outputModeStdout,
 		file:          outputFile,
 		httpURL:       opts.httpURL,
+		httpClient:    opts.httpClient,
 		httpBatch:     opts.httpBatch,
 		httpTimeout:   opts.httpTO,
 		httpAuth:      opts.httpAuth,
@@ -323,7 +415,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		// into the durable file, not truncate it on each invocation.
 		appendFile: true,
 	}, stderr)
-	if err != nil {
+	if err != nil || opts.checkSinkOnly {
 		return false, "", "", err
 	}
 
@@ -349,16 +441,9 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		}
 	}
 
-	var eng *rule.Engine
-	if opts.sel.findings || opts.enforce || len(opts.ruleDirs) > 0 || opts.noBuiltin {
-		ruleDirs, expandErr := expandHookRuleDirs(opts.ruleDirs)
-		if expandErr != nil {
-			return false, "", "", closeWithDiagnostic(expandErr)
-		}
-		eng, err = buildEngine(ruleDirs, opts.noBuiltin)
-		if err != nil {
-			return false, "", "", closeWithDiagnostic(err)
-		}
+	eng, err := opts.engine()
+	if err != nil {
+		return false, "", "", closeWithDiagnostic(err)
 	}
 	// Hook processes are short-lived, so sequence windows use the shared state
 	// database. Unavailable state skips sequence rules; it must not disable an
@@ -556,6 +641,133 @@ func expandHookPath(path string) (string, error) {
 		return "", fmt.Errorf("path uses ~ but the home directory is unavailable")
 	}
 	return filepath.Clean(path), nil
+}
+
+func (opts hookOptions) engine() (*rule.Engine, error) {
+	if !(opts.sel.findings || opts.enforce || len(opts.ruleDirs) > 0 || opts.noBuiltin) {
+		return nil, nil
+	}
+	ruleDirs, err := expandHookRuleDirs(opts.ruleDirs)
+	if err != nil {
+		return nil, err
+	}
+	if opts.engines == nil || len(ruleDirs) == 0 {
+		return buildEngine(ruleDirs, opts.noBuiltin)
+	}
+	return opts.engines.load(ruleDirs, opts.noBuiltin, os.DirFS)
+}
+
+type hookEngineCache struct {
+	stamp string
+	eng   *rule.Engine
+}
+
+func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(string) fs.FS) (*rule.Engine, error) {
+	if cache.eng != nil {
+		stamp, err := hookRulesStamp(dirs, dirFS, nil)
+		if err == nil && stamp == cache.stamp {
+			return cache.eng, nil
+		}
+		*cache = hookEngineCache{}
+		if err != nil {
+			return buildEngine(dirs, noBuiltin)
+		}
+	}
+	var operators []rule.Source
+	stamp, err := hookRulesStamp(dirs, dirFS, &operators)
+	if err != nil {
+		return buildEngine(dirs, noBuiltin)
+	}
+	var builtins []rule.Source
+	if !noBuiltin {
+		builtins, err = loadBuiltinRuleSources()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sources, err := overlayRuleSources(builtins, operators)
+	if err != nil {
+		return buildEngine(dirs, noBuiltin)
+	}
+	eng, err := compileEffectiveEngine(sources, noBuiltin)
+	if err == nil {
+		*cache = hookEngineCache{stamp: stamp, eng: eng}
+	}
+	return eng, err
+}
+
+func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.Source) (string, error) {
+	stamp := sha256.New()
+	reader := hookRuleReader{stamp: stamp, decode: operators != nil}
+	for dir := range slices.Values(dirs) {
+		files := dirFS(dir)
+		paths, err := rule.RuleFilePathsFS(files, ".")
+		if err != nil {
+			return "", err
+		}
+		if len(paths) == 0 {
+			return "", fmt.Errorf("rules dir %q: no YAML rule files found", dir)
+		}
+		parents := map[string]struct{}{".": {}}
+		for name := range slices.Values(paths) {
+			for parent := path.Dir(name); ; parent = path.Dir(parent) {
+				if _, seen := parents[parent]; seen {
+					break
+				}
+				parents[parent] = struct{}{}
+				paths = append(paths, parent)
+			}
+		}
+		for name := range slices.Values(append(paths, ".")) {
+			info, err := fs.Stat(files, name)
+			if err != nil {
+				return "", err
+			}
+			modified := info.ModTime()
+			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
+				return "", err
+			}
+			if _, ok := parents[name]; ok {
+				continue
+			}
+			source, err := reader.read(files, name, info.Size())
+			if err != nil {
+				return "", err
+			}
+			if operators != nil {
+				source.Path = filepath.Join(dir, name)
+				*operators = append(*operators, source)
+			}
+		}
+	}
+	return string(stamp.Sum(nil)), nil
+}
+
+type hookRuleReader struct {
+	stamp  io.Writer
+	decode bool
+}
+
+func (r hookRuleReader) read(files fs.FS, name string, size int64) (rule.Source, error) {
+	const maxRuleFileSize = 4 << 20
+	f, err := files.Open(name)
+	if err != nil {
+		return rule.Source{}, err
+	}
+	limited := &io.LimitedReader{R: f, N: maxRuleFileSize + 1}
+	var source rule.Source
+	if r.decode {
+		source, err = rule.LoadSource(io.TeeReader(limited, r.stamp), name)
+	} else {
+		_, err = io.Copy(r.stamp, limited)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return rule.Source{}, err
+	}
+	if n := maxRuleFileSize + 1 - limited.N; n > maxRuleFileSize || n != size {
+		return rule.Source{}, fmt.Errorf("rules entry %q has unexpected size %d", name, n)
+	}
+	return source, nil
 }
 
 func expandHookRuleDirs(dirs []string) (multiFlag, error) {
