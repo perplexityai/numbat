@@ -103,6 +103,25 @@ func TestEngineContentMatchesAtMaxBytes(t *testing.T) {
 	}
 }
 
+func TestEngineCommandMatchWithUnusedToolInputBranch(t *testing.T) {
+	pattern := strings.Repeat("x", 500)
+	eng := mustEngine(t, Rule{
+		ID:       "t.mixed_command",
+		Severity: model.SeverityHigh,
+		Enforce:  new(true),
+		Expr: `(event.event_type == "command.exec" && event.command.matches("` + pattern + `")) ||
+		           (event.event_type == "file.write" && event.tool_input.contains("marker"))`,
+	})
+	ev := model.Event{EventType: model.EventCommandExec, Command: strings.Repeat("y", 1<<20) + pattern}
+	matches, err := eng.Eval(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || !matches[0].EnforcementMatch {
+		t.Fatal("expected one enforceable command match")
+	}
+}
+
 func TestEngineShellCommandsUsesExecutableStatements(t *testing.T) {
 	eng := mustEngine(t, Rule{
 		ID:       "t.scheduler",
