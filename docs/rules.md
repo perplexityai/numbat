@@ -373,10 +373,11 @@ The command that `ssh` runs on another host is projected the same way, with
 `ssh`, its options, and the destination as the wrapper. Remote commands are
 detection-only. A rule is judged on the local commands first, and that result
 alone decides blocking and errors. If it does not match, the rule is judged
-again with the remote commands appended after the local ones. A rule that tests
-position, count, or absence over the whole list can therefore match on the
-mixed list. Sequence rules do not read remote commands. A pre-action hook
-writes such a finding after its decision, and only when it does not deny.
+again on the remote commands of each `ssh` invocation as a separate list, so
+one list never holds commands from two hosts. In `ssh a ssh b cmd`, the list
+for `a` holds `ssh b cmd` and the list for `b` holds `cmd` with both `ssh`
+wrappers. Sequence rules do not read remote commands. A pre-action hook writes
+such a finding after its decision, and only when it does not deny.
 
 Match an output redirect:
 

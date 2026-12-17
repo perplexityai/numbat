@@ -201,6 +201,12 @@ pre-action callback also records whether numbat computed `deny` or
 written before the control response and does not prove response delivery or
 host behavior. A finding from only the remote command of `ssh` is written after
 that record, if there is one, and is in neither `finding_ids` nor `rule_ids`.
+No finding field marks it, because the closed 0.5.0 finding schema rejects new
+fields; the marker ships as an optional field with the next schema version.
+Until then, a pre-action finding absent from `finding_ids` of the `enforcement`
+record with the same `run_id`, or from a run with no such record, came from a
+remote command, unless that record failed to write.
+Scans and other hook events give no such sign.
 
 On Windows, pre-tool checks classify native PowerShell commands and normalize
 reported paths before CEL evaluation. Installed string commands use encoded

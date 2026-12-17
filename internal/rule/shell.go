@@ -33,7 +33,7 @@ const (
 
 type sequenceActivations struct {
 	detection            map[string]any
-	remote               map[string]any
+	remote               []map[string]any
 	shellUsable          bool
 	shellEnforcementSafe bool
 	err                  error
@@ -72,10 +72,11 @@ func prepareActivations(adapter types.Adapter, ev model.Event, needShellCommands
 	analysis := analyzeEventShellCommandsDetailed(ev)
 	detection[shellCommandsVariable] = shellCommandList(adapter, analysis.commands)
 	detection[shellParseFailedVariable] = !analysis.usable
-	var remote map[string]any
-	if len(analysis.all) > len(analysis.commands) {
-		remote = maps.Clone(detection)
-		remote[shellCommandsVariable] = shellCommandList(adapter, analysis.all)
+	var remote []map[string]any
+	for _, commands := range analysis.remote {
+		activation := maps.Clone(detection)
+		activation[shellCommandsVariable] = shellCommandList(adapter, commands)
+		remote = append(remote, activation)
 	}
 	if analysis.err != nil {
 		analysis.err = &shellAnalysisError{err: analysis.err, unusable: !analysis.usable}
@@ -219,7 +220,7 @@ type shellAnalyzer struct {
 
 type shellAnalysis struct {
 	commands        []ShellCommand
-	all             []ShellCommand
+	remote          [][]ShellCommand
 	usable          bool
 	enforcementSafe bool
 	err             error
@@ -266,9 +267,12 @@ func analyzeShellCommandsDetailed(source string, dialect commandDialect) shellAn
 		err:             err,
 	}
 	for i := 0; i < len(a.remote); i++ {
+		n := len(a.commands)
 		a.remote[i]()
+		if len(a.commands) > n {
+			analysis.remote = append(analysis.remote, a.commands[n:])
+		}
 	}
-	analysis.all = a.commands
 	return analysis
 }
 

@@ -78,6 +78,7 @@ func TestEvalDetailedShellParity(t *testing.T) {
 		{"ssh remote", `shell_commands.exists(c, c.name == "gh" && c.wrappers.exists(w, w.argv == ["ssh", "-p", "22", "host.example"]))`, `ssh -p 22 host.example gh repo fork example/project`, false, false},
 		{"ssh remote absence", `!shell_commands.exists(c, c.name == "gh")`, `ssh -p 22 host.example gh repo fork example/project`, true, false},
 		{"ssh unparsed remote", `shell_commands.exists(c, c.name == "ssh")`, `ssh host.example 'if then'`, true, false},
+		{"ssh remote alone", `shell_commands.size() == 1 && shell_commands[0].name == "gh"`, `ssh a.example gh repo fork example/a; ssh b.example gh repo fork example/b`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sources := []Source{{Name: "synthetic", Rules: []Rule{{
@@ -110,5 +111,17 @@ func TestEvalDetailedShellParity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEvalRemoteCommandsSeparate(t *testing.T) {
+	for expr, command := range map[string]string{
+		`shell_commands.exists(c, c.name == "ssh") && shell_commands.exists(c, c.name == "gh")`: `ssh -p 22 host.example gh repo fork example/project`,
+		`shell_commands.filter(c, c.name == "gh").size() == 2`:                                  `ssh a.example gh repo fork example/a; ssh b.example gh repo fork example/b`,
+	} {
+		engine := mustEngine(t, Rule{ID: "test.remote", Severity: model.SeverityHigh, Expr: expr})
+		if matches, err := engine.Eval(model.Event{EventType: model.EventCommandExec, ToolName: "bash", Command: command}); len(matches) != 0 || err != nil {
+			t.Fatalf("%s on %q: matches=%+v err=%v", expr, command, matches, err)
+		}
 	}
 }
