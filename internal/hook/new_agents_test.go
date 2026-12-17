@@ -112,6 +112,8 @@ func TestNewAgentToolMapping(t *testing.T) {
 		{AgentAmp, map[string]any{"tool_name": "read_web_page", "tool_input": map[string]any{"url": "https://example.com"}}, model.EventNetworkIndicator, "https://example.com"},
 		{AgentAuggie, map[string]any{"tool_name": "remove-files", "tool_input": map[string]any{"path": "/tmp/c"}}, model.EventFileDelete, "/tmp/c"},
 		{AgentKiro, map[string]any{"tool_name": "fs_read", "tool_input": map[string]any{"operations": []any{map[string]any{"path": "/tmp/d"}}}}, model.EventFileRead, "/tmp/d"},
+		// Kiro v3 engine (observed with Kiro CLI 3.9.0 --v3): the built-in read tool reports read_file with a single path.
+		{AgentKiro, map[string]any{"hook_event_name": "PreToolUse", "cwd": "/work", "tool_name": "read_file", "tool_input": map[string]any{"path": "/work/.env", "offset": nil, "limit": nil}}, model.EventFileRead, "/work/.env"},
 		{AgentGoose, map[string]any{"tool_name": "developer__shell", "tool_input": map[string]any{"command": "go test ./..."}}, model.EventCommandExec, "go test ./..."},
 		{AgentGoose, map[string]any{"tool_name": "developer__write", "tool_input": map[string]any{"path": "/tmp/goose"}}, model.EventFileWrite, "/tmp/goose"},
 		{AgentKilo, map[string]any{"tool_name": "bash", "tool_input": map[string]any{"command": "git status"}}, model.EventCommandExec, "git status"},

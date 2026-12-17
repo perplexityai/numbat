@@ -10,6 +10,8 @@ Rule expressions can use:
   emitted JSON names.
 - `shell_commands`, a rule-only parsed view of commands found in
   `event.command`.
+- `shell_parse_failed`, a rule-only boolean that is true when analysis of
+  `event.command` produced no usable projection.
 
 Embedded rules are monitor-only by default. See the
 [built-in catalog](rule-catalog.md) for coverage and [`rules/`](../rules/) for
@@ -431,12 +433,24 @@ syntax whose final value depends on runtime state. Use `arguments` instead of
 
 The parser identifies only statically visible commands. It does not execute
 code or read referenced scripts. A POSIX command name given by one plain
-variable (`$g`, `"$g"`, `${g}`) resolves only when the immediately preceding
-statement in the same list is a single static scalar assignment to that
-variable and the script contains nothing that can change variables behind the
-analyzer's back, such as `trap`, `eval`, `source`, `declare`, `export`,
-`readonly`, `set`, `IFS`, or arithmetic assignment; this list is not
-exhaustive and inline child scripts do not inherit assignments.
+variable (`$g`, `"$g"`, `${g}`) can resolve from an immediately preceding
+single static scalar assignment in the same list. Detection also accepts one
+literal top-level assignment earlier in the script when the variable is
+written exactly once. That value may split on spaces and tabs, as in
+`K="kubectl --context c -n ns"; true; $K exec p -- sh`; a quoted use must
+remain one word. Globs, substitutions, arithmetic, and runtime-dependent
+values stay unresolved. Script-wide inference is detection-only, including
+commands unwrapped from an inferred launcher.
+
+Both paths abstain when the script contains variable-mutating constructs such
+as `trap`, `eval`, `source`, `declare`, `export`, `readonly`, `set`, or `IFS`.
+Builtins that can write through expanded names or arithmetic operands,
+including `read`, `mapfile`, `getopts`, `wait`, `compgen`, `printf`, and
+`test`/`[`/`[[`, also disable inference. This intentionally includes ordinary
+printing and tests rather than interpreting formats or possible write targets.
+The safety prepass stops inferring names beyond 64 statements, and split
+assignment values are limited to 512 words. Inline child scripts keep their
+own assignment scope.
 Shell-managed names such as `RANDOM`, `OPTIND`, `BASH_SUBSHELL`, and
 `BASH_MONOSECONDS` also stay unresolved: an assignment is not proof of their
 runtime value.
@@ -457,7 +471,35 @@ Set `tool_name` in a fixture when a Windows command depends on a specific dialec
 If part of a command is dynamic, malformed, unsupported, or over a parser
 bound, numbat emits a diagnostic. Proven independent commands remain available
 for detection. If no usable projection remains, rules that reference
-`shell_commands` skip that event.
+`shell_commands` skip that event. This happens, for example, when a command
+cannot be parsed (such as a PowerShell script recorded under a POSIX shell
+`tool_name`), when its only executable is dynamic (such as `"$run" curl ...`),
+or when the input is over 262144 bytes.
+
+A rule that must still see such a command references `shell_parse_failed`. It
+is then evaluated with an empty `shell_commands` and `shell_parse_failed` set
+to true, and can add a raw-text clause for that case:
+
+```cel
+shell_commands.exists(command, command.name == "curl") ||
+(shell_parse_failed && event.command.matches("(^|\\s)curl\\s"))
+```
+
+`shell_parse_failed` is false when at least one command was projected, when
+analysis reported no problem, and when the event has no command. The diagnostic
+is emitted either way.
+
+A reference to `shell_parse_failed` anywhere in an expression, even in a branch
+that can never be true, opts the whole rule in to these events. A rule that
+matches on absence, such as `!shell_commands.exists(...)` or
+`shell_commands.size() == 0`, then matches every such command unless it also
+tests the flag.
+
+The raw-text clause has the limits of any `event.command` match. A match by a
+rule that references `shell_parse_failed` is detection-only on such a command.
+A rule that reads only `event.command` is not shell-derived:
+with `enforce: true` it can still deny such a command, and adding a
+`shell_parse_failed` clause to it makes it detection-only there.
 
 Detection recognizes explicit PowerShell `-WhatIf` requests and a statically
 visible `$WhatIfPreference = $true` for known cmdlet names and exact
@@ -556,6 +598,12 @@ eligibility, not whether a particular host or hook mode would block the action.
 For an enforce-enabled rule that uses `shell_commands`, include at least one
 eligible case and one detection-only case.
 
+A `no_match` case fails with the shell analysis diagnostic when one of its
+commands has no usable projection and the rule under test would skip it, that
+is, when the rule or one of its sequence steps reads `shell_commands` without
+`shell_parse_failed`. `no_match` on an event the rule never evaluated proves
+nothing. A `match` case runs, because a skip can only remove matches.
+
 For an ad hoc NDJSON fixture:
 
 ```sh
@@ -574,6 +622,11 @@ Unlike companion fixtures, NDJSON fixtures receive no defaults. Each line must
 be a valid normalized event object; emitted event records can be used directly.
 See the [event schema](schema/v0.5.0/event-record.schema.json) for required
 fields.
+
+A fixture line whose command has no usable projection does not fail the run,
+but rules that read `shell_commands` without `shell_parse_failed` skip it.
+Text mode names each such line on stderr, and `--json` reports it as
+`coverage.shell_parse: "unusable"`. `--expect-none` can pass on such a run.
 
 ## Sequence rules
 
@@ -626,9 +679,9 @@ Sequence matching is conservative:
 hook callbacks persist their bounded window in `$HOME/.numbat/state.db`
 (`--state-db` overrides the path). A change to the loaded sequence-rule set
 that affects matching, enforcement, or rule version invalidates old windows.
-Parser and projection updates also invalidate old verdicts; the current
-projection revision is `sequence-projection-v10`. If
-the state cannot be opened, correlation fails open with a warning.
+Parser and projection updates also invalidate old verdicts through
+`sequenceProjectionRevision` in `internal/sequence/store.go`. If the state
+cannot be opened, correlation fails open with a warning.
 
 An enforced sequence may block only the action matching its final step.
 Earlier steps have already been observed. Scan, OTLP, post-action, and monitor
@@ -641,7 +694,20 @@ Companion tests for sequence rules list the ordered events inside one case.
 
 Pass `--rules-dir DIR` more than once to load multiple operator directories.
 numbat walks each directory recursively in path order and skips companion test
-files.
+files and directories whose names start with `.`, such as `.git` and `.github`.
+A file reached through more than one `--rules-dir`, such as `DIR` and
+`DIR/team`, loads once; two different files with the same ID fail the load.
+
+A Kubernetes ConfigMap or Secret volume stores its files in a hidden revision
+directory, points a `..data` symlink at it, and links each projected key from
+the top level, including nested `items[].path` entries such as
+`team/rule.yaml`. When a rules directory contains a `..data` symlink, numbat
+loads rules and companion tests only from the tree under `..data`, so flat,
+nested, and mixed projections load each file once, and paths in diagnostics
+read `DIR/..data/team/rule.yaml`. The `..data` symlink must name, by a single
+path element, a sibling directory that is not itself a symlink, as Kubernetes
+writes it; any other target fails the load, as does a symlink anywhere in the
+tree under `..data`.
 
 ```sh
 numbat scan --rules-dir ./team-rules --rules-dir ./host-rules
@@ -660,7 +726,9 @@ validated but absent from `rules list`, which prints the effective compiled
 catalog.
 
 For fleet policy, deploy a versioned operator directory separately from the
-binary. Installed hook callbacks reload it on each invocation; a running
+binary. Installed hook callbacks reload it on each invocation; a
+`hook --stream` process reloads it when a file's mode, size, or modification
+time changes; a running
 `collect` process must restart after a change. Keep policy files outside agent
 workspaces and read-only to the monitored user when possible. numbat validates
 rules but does not verify signed rule bundles:

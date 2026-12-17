@@ -119,9 +119,14 @@ source-exposed Pi, OpenCode, and Kilo reasoning; hidden model chain-of-thought i
 not reconstructed. Repeat
 `--output file --output http --http-url URL` to keep the file and also attempt
 direct HTTP delivery. Direct HTTP alone is not durable: it has bounded in-memory
-buffering, but no disk spool. numbat does not rotate output files itself; for
-long-running all-event streams, let your log forwarder or OS retention policy
-manage the file. Hook HTTP requests use a five-second timeout by default; change
+buffering, but no disk spool. On Unix, `numbat hook` and `numbat collect` can
+rotate the output file by size: `--output-file-max-bytes N` renames it to
+`<output-file>.<unix-nanoseconds>` once it reaches N bytes and keeps the newest
+`--output-file-keep K` (1..1024, default 4) rotated files, logging each deletion to
+stderr. Writers sharing one file coordinate with `flock`, so several numbat
+processes may append to and rotate the same path. Without the flag (default
+0), numbat never rotates; let your log forwarder or OS retention policy manage
+the file. Hook HTTP requests use a five-second timeout by default; change
 it with `--http-timeout`. Agents normally wait for the callback process to exit,
 so direct HTTP adds request latency on the hook path. HTTP auth secrets are never
 written into hook settings;
@@ -200,6 +205,21 @@ that record, if there is one, and is in neither `finding_ids` nor `rule_ids`.
 On Windows, pre-tool checks classify native PowerShell commands and normalize
 reported paths before CEL evaluation. Installed string commands use encoded
 PowerShell so paths and output arguments are not reinterpreted by a shell.
+
+In `--enforce` mode, the generated Pi extension keeps up to two persistent
+`numbat hook --stream` child processes alive per session, one for `pre-tool` and
+one for `post-tool`. Each holds roughly 47 MB of resident memory with the
+built-in rules. Both `tool_call` and `tool_result` await a reply for up to 9
+seconds, though `tool_result` never blocks. On a 9-second timeout or protocol error the child is killed with
+`SIGKILL` and queued callbacks fail open with queued results dropped; on
+`session_shutdown` queued waiters are resolved, stdin is closed so in-flight
+writes finish at EOF, and shutdown waits for the stream children to exit up to
+the 9-second `SIGKILL` fallback (killing any child still closing if the host
+exits first), dropping any unforwarded queued results. Restart or reload Pi after upgrading the `numbat`
+binary so running sessions start stream children from the new binary. Awaiting
+`tool_result` preserves result-before-next-call ordering across assistant turns
+for sequence rules, not between sibling parallel tool calls that Pi preflights
+together in the same turn.
 
 Hook payloads are limited to 4 MiB. An oversized or malformed payload produces
 no numbat deny response and is reported as a diagnostic.
