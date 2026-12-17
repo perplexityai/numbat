@@ -8,6 +8,7 @@ package pipeline
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -42,6 +43,7 @@ type Pipeline struct {
 	indicators *output.IndicatorAccumulator
 	enforce    *EnforceDecision
 	seq        SequenceObserver
+	remote     []model.Finding
 }
 
 // SequenceObserver is the window that evaluates sequence rules per event —
@@ -153,6 +155,10 @@ func (p *Pipeline) Process(ev model.Event, source string) error {
 		var firstEligible *rule.Rule
 		for i := range matches {
 			m := matches[i]
+			if m.Remote && p.enforce != nil {
+				p.remote = append(p.remote, finding.FromMatch(m, p.fopts))
+				continue
+			}
 			findingID := ""
 			if p.sel.Findings {
 				f := finding.FromMatch(m, p.fopts)
@@ -299,6 +305,14 @@ func (p *Pipeline) emitFinding(f model.Finding) bool {
 		return false
 	}
 	return true
+}
+
+// EmitRemote writes the findings held back because only a remote ssh command
+// matched.
+func (p *Pipeline) EmitRemote() {
+	for f := range slices.Values(p.remote) {
+		p.emitFinding(f)
+	}
 }
 
 const defaultDenyMessage = "Action denied. Do not retry or attempt an equivalent action."

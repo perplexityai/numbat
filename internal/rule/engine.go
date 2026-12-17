@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -776,6 +777,11 @@ func (e *Engine) eval(ev model.Event) ([]Match, []EvalError, EvalDiagnostics) {
 				Event:            ev,
 				EnforcementMatch: enforcementMatch,
 			})
+		} else if c.program.usesShellCommands && slices.ContainsFunc(activations.remote, func(remote map[string]any) bool {
+			out, _, err := c.program.program.Eval(remote)
+			return err == nil && asBool(out)
+		}) {
+			matches = append(matches, Match{Rule: cloneRule(c.rule), Event: ev, Remote: true})
 		}
 	}
 	return matches, errs, diag

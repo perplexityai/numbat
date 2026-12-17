@@ -767,6 +767,9 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			processErr = errors.Join(processErr, fmt.Errorf("emit enforcement decision %s: %w", decision.DecisionID, emitErr))
 		}
 	}
+	if dec != nil && !dec.Blocked {
+		p.EmitRemote()
+	}
 	rotationDiagnostics.Flush(em)
 	recordErrors := em.Stats().RecordErrors
 

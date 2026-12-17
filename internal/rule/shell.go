@@ -3,6 +3,8 @@ package rule
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/google/cel-go/common/types"
@@ -32,6 +34,7 @@ const (
 
 type sequenceActivations struct {
 	detection            map[string]any
+	remote               []map[string]any
 	shellUsable          bool
 	shellEnforcementSafe bool
 	err                  error
@@ -70,11 +73,18 @@ func prepareActivations(adapter types.Adapter, ev model.Event, needShellCommands
 	analysis := analyzeEventShellCommandsDetailed(ev)
 	detection[shellCommandsVariable] = shellCommandList(adapter, analysis.commands)
 	detection[shellParseFailedVariable] = !analysis.usable
+	var remote []map[string]any
+	for commands := range slices.Values(analysis.remote) {
+		activation := maps.Clone(detection)
+		activation[shellCommandsVariable] = shellCommandList(adapter, commands)
+		remote = append(remote, activation)
+	}
 	if analysis.err != nil {
 		analysis.err = &shellAnalysisError{err: analysis.err, unusable: !analysis.usable}
 	}
 	return sequenceActivations{
 		detection:            detection,
+		remote:               remote,
 		shellUsable:          analysis.usable,
 		shellEnforcementSafe: analysis.enforcementSafe,
 		err:                  analysis.err,
@@ -199,6 +209,7 @@ type shellAnalyzer struct {
 	powerShellFunctions       map[string]string
 	activePowerShellFunctions map[string]bool
 	powerShellWhatIf          powerShellWhatIfState
+	remote                    []func()
 	enforcementUnsafe         bool
 	previousStatements        map[*syntax.Stmt]*syntax.Stmt
 	resolveNames              bool
@@ -210,6 +221,7 @@ type shellAnalyzer struct {
 
 type shellAnalysis struct {
 	commands        []ShellCommand
+	remote          [][]ShellCommand
 	usable          bool
 	enforcementSafe bool
 	err             error
@@ -249,12 +261,20 @@ func analyzeShellCommandsDetailed(source string, dialect commandDialect) shellAn
 			}
 		}
 	}
-	return shellAnalysis{
+	analysis := shellAnalysis{
 		commands:        a.commands,
 		usable:          err == nil || len(a.commands) > 0,
 		enforcementSafe: enforcementSafe,
 		err:             err,
 	}
+	for i := 0; i < len(a.remote); i++ {
+		n := len(a.commands)
+		a.remote[i]()
+		if len(a.commands) > n {
+			analysis.remote = append(analysis.remote, a.commands[n:])
+		}
+	}
+	return analysis
 }
 
 func commandDialectHint(toolName string) commandDialect {
@@ -708,6 +728,10 @@ func (a *shellAnalyzer) walk(source string, root syntax.Node, depth int, functio
 						a.parseDialect(script, dialectPOSIX, depth+1, innerWrappers)
 					}
 				}
+				if script, wrapper, ok := sshScript(source, args); ok {
+					innerWrappers := append(cloneWrappers(commandWrappers), wrapper)
+					a.remote = append(a.remote, func() { a.parseDialect(script, dialectPOSIX, depth+1, innerWrappers) })
+				}
 			}
 			if allowShellBuiltins {
 				if script, ok := evalScript(source, args); ok {
@@ -866,6 +890,10 @@ var (
 	execWrapper = commandWrapperSpec{
 		valueOptions: stringSet("-a"),
 		flagOptions:  stringSet("-c", "-l"),
+	}
+	sshWrapper = commandWrapperSpec{
+		valueOptions: stringSet("-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-o", "-P", "-p", "-R", "-S", "-w"),
+		flagOptions:  stringSet("-4", "-6", "-A", "-a", "-C", "-f", "-g", "-K", "-k", "-M", "-n", "-q", "-T", "-t", "-v", "-X", "-x", "-Y", "-y"),
 	}
 )
 
@@ -1354,6 +1382,18 @@ func evalScript(source string, args []*syntax.Word) (string, bool) {
 		return "", false
 	}
 	return joinScriptWords(source, args[1:])
+}
+
+func sshScript(source string, args []*syntax.Word) (string, ShellWrapper, bool) {
+	name, _ := commandName(args)
+	if commandProgram(name) != "ssh" {
+		return "", ShellWrapper{}, false
+	}
+	inner, _ := commandAfterWrapper(args, sshWrapper)
+	inner, _ = commandAfterWrapper(inner, sshWrapper)
+	script, ok := joinScriptWords(source, inner)
+	wrapper, err := wrapperProjection(source, args, inner)
+	return script, wrapper, ok && err == nil
 }
 
 func commandName(args []*syntax.Word) (string, bool) {

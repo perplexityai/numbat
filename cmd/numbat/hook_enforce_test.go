@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -876,6 +877,47 @@ func TestBuiltinSSHDetectionsRemainMonitorOnly(t *testing.T) {
 	} {
 		if !strings.Contains(string(records), want) {
 			t.Fatalf("monitor-only finding or decision %q missing from records: %q", want, records)
+		}
+	}
+}
+
+func TestHookRemoteSSHFindingNeverDenies(t *testing.T) {
+	dir := writeEnforceRuleFiles(t, map[string]string{
+		"enforce.yaml": criticalEnforceRule,
+		"gh.yaml":      "id: test.gh\nversion: \"1\"\ntitle: gh\nseverity: critical\nenforce: true\nexpr: shell_commands.exists(c, c.name == \"gh\")\n",
+		"ssh.yaml":     "id: test.ssh\nversion: \"1\"\ntitle: ssh\nseverity: low\nexpr: shell_commands.exists(c, c.name == \"ssh\")\n",
+	})
+	for tc := range slices.Values([]struct {
+		command, decision, records string
+	}{
+		{"ssh host.example gh repo fork example/project", model.EnforcementDecisionNoOverride, "[test.ssh enforcement test.gh]"},
+		{"cat .env; ssh host.example gh repo fork example/project", model.EnforcementDecisionDeny, "[enforce_test.critical_block test.ssh enforcement]"},
+	}) {
+		outFile := filepath.Join(t.TempDir(), "records.ndjson")
+		payload := fmt.Sprintf(`{"session_id":"s1","cwd":"/repo","tool_name":"Bash","tool_input":{"command":%q}}`, tc.command)
+		out, errb, code := runCLIStdin(payload, "hook", "pre-tool", "--agent", "claude", "--enforce", "--no-builtin-rules",
+			"--rules-dir", dir, "--output", "file", "--output-file", outFile)
+		if code != 0 || (decodeDecision(t, out) == "deny") != (tc.decision == model.EnforcementDecisionDeny) {
+			t.Fatalf("%s: exit=%d stdout=%q stderr=%q", tc.command, code, out, errb)
+		}
+		records := readHookRecords(t, outFile)
+		var got, ruleIDs, findingIDs []any
+		for record := range slices.Values(records) {
+			if record["record_type"] == output.RecordEnforcement {
+				got = append(got, "enforcement")
+				break
+			}
+			got = append(got, record["rule_id"])
+			ruleIDs = append(ruleIDs, record["rule_id"])
+			findingIDs = append(findingIDs, record["finding_id"])
+		}
+		for record := range slices.Values(records[len(got):]) {
+			got = append(got, record["rule_id"])
+		}
+		decision := enforcementRecord(t, records)
+		if fmt.Sprint(got) != tc.records || decision["decision"] != tc.decision ||
+			fmt.Sprint(decision["rule_ids"]) != fmt.Sprint(ruleIDs) || fmt.Sprint(decision["finding_ids"]) != fmt.Sprint(findingIDs) {
+			t.Fatalf("%s: records=%v decision=%#v", tc.command, got, decision)
 		}
 	}
 }
