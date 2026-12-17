@@ -110,6 +110,10 @@ func TestNewAgentToolMapping(t *testing.T) {
 		{AgentQwen, map[string]any{"tool_name": "WriteFile", "tool_input": map[string]any{"file_path": "/tmp/b"}}, model.EventFileWrite, "/tmp/b"},
 		{AgentCline, map[string]any{"hookName": "tool_call", "taskId": "t1", "workspaceRoots": []any{"/work"}, "preToolUse": map[string]any{"toolName": "execute_command", "parameters": map[string]any{"command": "pwd"}}}, model.EventCommandExec, "pwd"},
 		{AgentAmp, map[string]any{"tool_name": "read_web_page", "tool_input": map[string]any{"url": "https://example.com"}}, model.EventNetworkIndicator, "https://example.com"},
+		{AgentKiro, map[string]any{"tool_name": "fs_append", "tool_input": map[string]any{"path": "/tmp/log", "text": "entry"}}, model.EventFileWrite, "/tmp/log"},
+		{AgentKiro, map[string]any{"tool_name": "delete_file", "tool_input": map[string]any{"targetFile": "/tmp/old", "path": "/tmp/other"}}, model.EventFileDelete, "/tmp/old"},
+		{AgentKiro, map[string]any{"tool_name": "execute_pwsh", "tool_input": map[string]any{"command": "Get-Date"}}, model.EventCommandExec, "Get-Date"},
+		{AgentKiro, map[string]any{"tool_name": "web_fetch", "tool_input": map[string]any{"url": "https://example.com/docs"}}, model.EventNetworkIndicator, "https://example.com/docs"},
 		{AgentAuggie, map[string]any{"tool_name": "remove-files", "tool_input": map[string]any{"path": "/tmp/c"}}, model.EventFileDelete, "/tmp/c"},
 		{AgentKiro, map[string]any{"tool_name": "fs_read", "tool_input": map[string]any{"operations": []any{map[string]any{"path": "/tmp/d"}}}}, model.EventFileRead, "/tmp/d"},
 		{AgentGoose, map[string]any{"tool_name": "developer__shell", "tool_input": map[string]any{"command": "go test ./..."}}, model.EventCommandExec, "go test ./..."},
@@ -142,6 +146,19 @@ func TestNewAgentToolMapping(t *testing.T) {
 		if err := ev.Validate(); err != nil {
 			t.Errorf("%s mapped invalid event: %v", tc.agent, err)
 		}
+	}
+}
+
+func TestKiroRemoteWebSearch(t *testing.T) {
+	ev := Map(LifecyclePreTool, AgentKiro, model.AgentKiro, "evt", map[string]any{
+		"tool_name":  "remote_web_search",
+		"tool_input": map[string]any{"query": "go docs"},
+	})
+	if err := ev.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if ev.EventType != model.EventNetworkIndicator || ev.ContentPreview != "go docs" || ev.URL != "" {
+		t.Errorf("got %s preview=%q URL=%q", ev.EventType, ev.ContentPreview, ev.URL)
 	}
 }
 

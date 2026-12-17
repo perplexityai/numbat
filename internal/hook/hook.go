@@ -2405,12 +2405,16 @@ func portableToolFamily(agent, name string) string {
 		}
 	case AgentKiro:
 		switch lower {
-		case "execute_bash", "shell":
+		case "execute_bash", "execute_pwsh", "shell":
 			return "shell"
 		case "fs_read", "read":
 			return "read"
-		case "fs_write", "write", "str_replace":
+		case "fs_write", "fs_append", "write", "str_replace":
 			return "write"
+		case "delete_file":
+			return "delete"
+		case "web_fetch", "remote_web_search":
+			return "web"
 		}
 	case AgentGoose:
 		switch lower {
@@ -2568,6 +2572,9 @@ func classifyPortableTool(ev *model.Event, r *resolver, post bool) {
 		if r.agent == AgentAuggie && strings.EqualFold(name, "remove-files") {
 			ev.EventType = model.EventFileDelete
 		}
+	case "delete":
+		ev.EventType = model.EventFileDelete
+		ev.FilePath = firstString(input, "targetFile")
 	case "browser":
 		ev.EventType = model.EventToolCall
 		ev.Tags = append(ev.Tags, "browser")
