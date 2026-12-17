@@ -55,6 +55,8 @@ const urlUserinfoMask = "***"
 // YAML key). Capture group 1 includes a shell expansion's opening ${, if present.
 const secretKey = `((?:\$\{)?[A-Za-z0-9_."'-]*` + secretKeyTerm + `[A-Za-z0-9_."'-]*)`
 
+const secretFlag = `((?:^|\s)--[A-Za-z0-9-]*` + secretKeyTerm + `(?i:-(?:string|binary|value))?)`
+
 // credentialQueryKeys is the set of URL query-parameter keys that carry
 // credential or signature material — the live-auth params a presigned URL
 // embeds. It is anchored on exact key spellings common across signed URLs,
@@ -539,6 +541,9 @@ var assignPatterns = []assignPattern{
 	// Unquoted value: KEY=value / KEY: value (stops at whitespace, comma,
 	// or closing brace/bracket so it never eats trailing structure).
 	{regexp.MustCompile(secretKey + `(\s*[:=]\s*)([^\s,}\]"']+)()`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+")([^"]*)(")`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+')([^']*)(')`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+)([^\s"'-]\S*)()`), 1, 2, 3, 4},
 }
 
 // assignPattern pairs a compiled regex with the submatch indices for the key,
