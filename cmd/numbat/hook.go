@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,9 +11,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -55,6 +64,9 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func hookUsage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   numbat hook EVENT --agent NAME [output flags]  handle one live integration callback
+  numbat hook EVENT --agent NAME --stream        handle one callback per stdin line
+  numbat hook EVENT --agent NAME --stream --listen PATH
+                                                 serve that protocol on a Unix socket
   numbat hook install --agent NAME|all           install numbat's live integrations
   numbat hook uninstall --agent NAME|all         remove numbat-owned live integrations
   numbat hook status [--agent NAME|all]          inspect numbat-owned configuration
@@ -94,6 +106,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	var outputValues multiFlag
 	fs.Var(&outputValues, "output", outputFlagHelp(outputModeStdout)+"; stdout mode writes records to hook stderr and is unavailable in enforce mode")
 	outputFile := fs.String("output-file", "", "destination path (required when --output includes file)")
+	outputFileMaxBytes := fs.Int64("output-file-max-bytes", 0, outputFileMaxBytesHelp)
+	outputFileKeep := fs.Int("output-file-keep", defaultOutputFileKeep, outputFileKeepHelp)
 	httpURL := fs.String("http-url", "", "ingest URL (required when --output includes http)")
 	httpBatch := fs.Int("http-batch-size", 500, "records per HTTP POST")
 	httpTimeout := fs.Duration("http-timeout", defaultHookHTTPTimeout, "HTTP request timeout")
@@ -105,13 +119,15 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	// Stable installer provenance; accepted but inert at runtime.
 	_ = fs.String("installed-by", "", "provenance marker set by hook install (ignored at runtime)")
 	stateDB := fs.String("state-db", "", "bbolt file holding live sequence-window state (default $HOME/.numbat/state.db)")
+	streamFlag := fs.Bool("stream", false, "handle each stdin line as one EVENT payload and write one response line per input line")
+	listenPath := fs.String("listen", "", "with --stream, serve the stream protocol on each connection to a Unix socket at `PATH` instead of stdin")
 	// Enforcement blocks only a rule marked enforce=true after its decision path
 	// completes cleanly. Unavailable correlation state affects sequence rules only.
 	enforceFlag := fs.Bool("enforce", false, "enforce mode: deny supported pre-action requests when a rule marked enforce=true matches (opt-in; default is monitor: detection-only, never blocks)")
 	var rf ruleFlags
 	rf.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules]")
+		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules] [--stream [--listen PATH]]")
 		printHTTPAuthEnvHelp(stderr, false)
 		fs.PrintDefaults()
 	}
@@ -124,85 +140,77 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 0
 	}
+	invalid := func() int {
+		if *streamFlag {
+			return 1
+		}
+		return 0
+	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(stderr, "hook: unexpected argument %q\n", fs.Arg(0))
-		return 0
+		return invalid()
 	}
 	if *agentFlag == "" {
 		fmt.Fprintln(stderr, "hook: --agent is required ("+hook.AgentUsage()+")")
-		return 0
+		return invalid()
 	}
 	sourceAgent, err := hook.ParseAgent(*agentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	sel, err := parseEmit(emitValues)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	content, err := parseContentMode(*contentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	scope, err := parseContentScope(*contentScopeFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	if *maxRecordBytes < 0 {
 		fmt.Fprintln(stderr, "hook: --max-record-bytes must be non-negative")
-		return 0
+		return invalid()
 	}
 	if err := validateContentSelection(content, sel); err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
+	}
+	if *outputFileMaxBytes < 0 {
+		fmt.Fprintln(stderr, "hook: --output-file-max-bytes must be non-negative")
+		return invalid()
 	}
 	lc, err := hook.ResolveLifecycle(*agentFlag, event)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		fs.Usage()
-		return 0
+		return invalid()
 	}
-
-	// At most one control response may reach stdout; Kiro's successful response
-	// is intentionally empty. committed covers returned partial writes;
-	// denyAttempted also covers a writer that panics mid-deny.
-	dw := &dirtyWriter{w: stdout}
-	denyAttempted := false
-	writeFallback := func() {
-		if !dw.committed && !denyAttempted {
-			writePassthrough(*agentFlag, lc, dw)
-		}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if listenSet && !*streamFlag {
+		fmt.Fprintln(stderr, "hook: --listen requires --stream")
+		return 1
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			// Retry only while stdout is known clean; never append allow to a deny.
-			func() {
-				defer func() { _ = recover() }()
-				writeFallback()
-			}()
-			func() {
-				defer func() { _ = recover() }()
-				if *enforceFlag {
-					fmt.Fprintln(stderr, noDecisionMessage)
-				} else {
-					fmt.Fprintf(stderr, "hook: recovered from panic (%T)\n", r)
-				}
-			}()
-		}
-	}()
-
-	// Monitor mode can write its passthrough before observation. Hosts may still
-	// wait for the process to exit, but a later panic cannot remove a required
-	// response. Kiro intentionally uses an empty success stream.
-	if !*enforceFlag {
-		writeFallback()
+	if listenSet && strings.TrimSpace(*listenPath) == "" {
+		fmt.Fprintln(stderr, "hook: --listen requires a socket path")
+		return 1
 	}
-
-	deny, reason, denyAgent, err := handleHook(event, lc, *agentFlag, sourceAgent, stdin, stderr, hookOptions{
+	if *streamFlag && hook.DenyUsesExitCode(*agentFlag) {
+		fmt.Fprintf(stderr, "hook: --stream does not support --agent %s\n", *agentFlag)
+		return 1
+	}
+	opts := hookOptions{
+		event:            event,
+		lifecycle:        lc,
+		agent:            *agentFlag,
+		sourceAgent:      sourceAgent,
 		caseID:           *caseID,
 		sel:              sel,
 		content:          content,
@@ -212,6 +220,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		stateDB:          *stateDB,
 		modes:            outputValues,
 		file:             *outputFile,
+		fileMaxBytes:     *outputFileMaxBytes,
+		fileKeep:         *outputFileKeep,
 		httpURL:          *httpURL,
 		httpBatch:        *httpBatch,
 		httpTO:           *httpTimeout,
@@ -224,9 +234,286 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		noBuiltin:        rf.noBuiltin,
 		enforce:          *enforceFlag,
 		visitFlags:       fs,
-	})
+	}
+	if !*streamFlag {
+		return opts.respond(stdin, stdout, stderr)
+	}
+	if err := opts.validateSink(); err != nil {
+		fmt.Fprintf(stderr, "hook: %v\n", err)
+		return 1
+	}
+	opts.engines = &hookEngineCache{}
+	if opts.httpURL != "" {
+		transport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		opts.httpClient = &http.Client{Transport: transport.Clone(), Timeout: opts.httpTO}
+		defer opts.httpClient.CloseIdleConnections()
+	}
+	if _, err := opts.engine(); err != nil {
+		if opts.enforce {
+			fmt.Fprintln(stderr, noDecisionMessage)
+		} else {
+			fmt.Fprintf(stderr, "hook: %v\n", err)
+		}
+		return 1
+	}
+	if *listenPath != "" {
+		return opts.listen(*listenPath, stderr)
+	}
+	return opts.serveStream(streamIO{r: stdin, w: stdout, stderr: stderr})
+}
+
+type streamPeer struct {
+	evaluate *sync.Mutex
+	done     <-chan struct{}
+	conn     interface {
+		SetReadDeadline(time.Time) error
+		SetWriteDeadline(time.Time) error
+	}
+	idle    time.Duration
+	frame   time.Duration
+	write   time.Duration
+	waiting func(idle bool) bool
+}
+
+func (p *streamPeer) stopped() bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *streamPeer) readDeadline(d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	return p.conn.SetReadDeadline(time.Now().Add(d))
+}
+
+func (p *streamPeer) writeDeadline() error {
+	if p == nil || p.write <= 0 {
+		return nil
+	}
+	return p.conn.SetWriteDeadline(time.Now().Add(p.write))
+}
+
+func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) {
+	if p == nil {
+		return 0, true
+	}
+	if in.oversized {
+		return 0, p.awaitInput()
+	}
+	if p.stopped() {
+		return 0, false
+	}
+	err := p.readDeadline(p.idle)
+	if err == nil {
+		err = p.peek(in.frames)
+	}
+	if err == nil {
+		err = p.readDeadline(p.frame)
+	}
+	if err == nil {
+		return 0, true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) || p.stopped() {
+		return 0, false
+	}
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+func (p *streamPeer) peek(frames *bufio.Reader) error {
+	if !p.awaitInput() {
+		return net.ErrClosed
+	}
+	_, err := frames.Peek(1)
+	return err
+}
+
+func (p *streamPeer) awaitInput() bool {
+	return p.waiting == nil || p.waiting(true)
+}
+
+func (p *streamPeer) framed() bool {
+	return p == nil || p.waiting == nil || p.waiting(false)
+}
+
+type streamIO struct {
+	r        io.Reader
+	w        io.Writer
+	stderr   io.Writer
+	diag     io.Writer
+	peer     *streamPeer
+	maxFrame int
+	retain   int
+}
+
+func (s streamIO) diagnostics() io.Writer {
+	if s.diag != nil {
+		return s.diag
+	}
+	return s.stderr
+}
+
+type streamFrames struct {
+	frames    *bufio.Reader
+	frame     []byte
+	oversized bool
+	maxFrame  int
+	retain    int
+}
+
+func (f *streamFrames) next() error {
+	f.frame = f.frame[:0]
+	for {
+		chunk, err := f.frames.ReadSlice('\n')
+		if !f.oversized {
+			f.frame = append(f.frame, chunk[:min(len(chunk), f.maxFrame+1-len(f.frame))]...)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) || len(f.frame) > f.maxFrame {
+			return err
+		}
+	}
+}
+
+func (f *streamFrames) finish(err error) {
+	f.oversized = errors.Is(err, bufio.ErrBufferFull)
+	if cap(f.frame) > f.retain {
+		f.frame = nil
+	}
+}
+
+func (s streamIO) readFailure(err error, n int) (int, bool) {
+	switch {
+	case errors.Is(err, io.EOF) && n == 0:
+		return 0, false
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, bufio.ErrBufferFull):
+		return 0, true
+	case s.peer.stopped():
+		return 0, false
+	}
+	stderr := s.diagnostics()
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+func (opts hookOptions) evaluateFrame(s streamIO, frame []byte, response *bytes.Buffer) (int, bool) {
+	if s.peer != nil {
+		s.peer.evaluate.Lock()
+		defer s.peer.evaluate.Unlock()
+		if s.peer.stopped() {
+			return 0, false
+		}
+	}
+	code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), response, s.stderr)
+	return code, true
+}
+
+func (opts hookOptions) answerFrame(s streamIO, in *streamFrames) (int, bool) {
+	if in.oversized {
+		return 0, true
+	}
+	var response bytes.Buffer
+	code, evaluated := opts.evaluateFrame(s, in.frame, &response)
+	if !evaluated {
+		return 0, false
+	}
+	err := s.peer.writeDeadline()
+	if err == nil {
+		_, err = s.w.Write(response.Bytes())
+	}
 	if err != nil {
-		if *enforceFlag {
+		stderr := s.diagnostics()
+		fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
+		return 1, false
+	}
+	return code, code == 0
+}
+
+func (opts hookOptions) serveStream(s streamIO) int {
+	in := &streamFrames{
+		frames:   bufio.NewReader(s.r),
+		maxFrame: cmp.Or(s.maxFrame, maxHookStdin),
+		retain:   cmp.Or(s.retain, hookStreamRetain),
+	}
+	for {
+		if code, ok := s.peer.awaitFrame(in, s.diagnostics()); !ok {
+			return code
+		}
+		err := in.next()
+		if !s.peer.framed() {
+			return 0
+		}
+		if code, ok := s.readFailure(err, len(in.frame)); !ok {
+			return code
+		}
+		if code, ok := opts.answerFrame(s, in); !ok {
+			return code
+		}
+		in.finish(err)
+	}
+}
+
+const hookStreamRetain = 64 << 10
+
+func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	// At most one control response may reach stdout; Kiro's successful response
+	// is intentionally empty. committed covers returned partial writes;
+	// denyAttempted also covers a writer that panics mid-deny.
+	dw := &dirtyWriter{w: stdout}
+	denyAttempted := false
+	writeFallback := func() {
+		if !dw.committed && !denyAttempted {
+			writePassthrough(opts.agent, opts.lifecycle, dw)
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if opts.engines != nil {
+				code = 1
+			}
+			// Retry only while stdout is known clean; never append allow to a deny.
+			func() {
+				defer func() { _ = recover() }()
+				writeFallback()
+			}()
+			func() {
+				defer func() { _ = recover() }()
+				if opts.enforce {
+					fmt.Fprintln(stderr, noDecisionMessage)
+				} else {
+					fmt.Fprintf(stderr, "hook: recovered from panic (%T)\n", r)
+				}
+			}()
+		}
+	}()
+
+	// Monitor mode can write its passthrough before observation. Hosts may still
+	// wait for the process to exit, but a later panic cannot remove a required
+	// response. Kiro intentionally uses an empty success stream.
+	if !opts.enforce {
+		writeFallback()
+	}
+
+	if opts.engines == nil && opts.enforce {
+		if err := opts.validateSink(); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", noDecisionMessage, err)
+			writeFallback()
+			return 0
+		}
+	}
+	deny, reason, denyAgent, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, stdin, stderr, opts)
+	if err != nil {
+		if opts.enforce {
 			fmt.Fprintln(stderr, noDecisionMessage)
 		} else {
 			fmt.Fprintf(stderr, "hook: %v\n", err)
@@ -235,14 +522,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 
 	// A clean enforce decision is the only path that attempts a deny. Claim the
 	// stream before Write so a panic cannot splice a trailing allow object onto it.
-	if *enforceFlag && err == nil && deny && !dw.committed {
+	if opts.enforce && err == nil && deny && !dw.committed {
 		if b, ok := denyBytes(denyAgent, reason); ok {
 			denyAttempted = true
 			n, werr := dw.Write(b)
 			if werr != nil || n != len(b) {
 				fmt.Fprintln(stderr, noDecisionMessage)
 			}
-		} else if hook.DenyUsesExitCode(*agentFlag) {
+		} else if hook.DenyUsesExitCode(opts.agent) {
 			denyAttempted = true
 			line := []byte(reason + "\n")
 			if n, werr := stderr.Write(line); werr == nil && n == len(line) {
@@ -259,6 +546,10 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 
 // hookOptions carries the parsed live-handler settings.
 type hookOptions struct {
+	event            string
+	lifecycle        hook.Lifecycle
+	agent            string
+	sourceAgent      string
 	caseID           string
 	sel              emitSelection
 	content          contentMode
@@ -268,7 +559,10 @@ type hookOptions struct {
 	stateDB          string
 	modes            []string
 	file             string
+	fileMaxBytes     int64
+	fileKeep         int
 	httpURL          string
+	httpClient       *http.Client
 	httpBatch        int
 	httpTO           time.Duration
 	httpAuth         string
@@ -280,16 +574,27 @@ type hookOptions struct {
 	noBuiltin        bool
 	enforce          bool
 	visitFlags       *flag.FlagSet
+	engines          *hookEngineCache
+	checkSinkOnly    bool
+}
+
+func (opts hookOptions) validateSink() error {
+	opts.checkSinkOnly = true
+	_, _, _, err := handleHook(opts.event, opts.lifecycle, opts.agent, opts.sourceAgent, nil, io.Discard, opts)
+	return err
 }
 
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	var httpFlagsSet []string
+	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
 			if httpOnlyFlags[f.Name] {
 				httpFlagsSet = append(httpFlagsSet, f.Name)
+			}
+			if fileOnlyFlags[f.Name] {
+				fileFlagsSet = append(fileFlagsSet, f.Name)
 			}
 		})
 	}
@@ -306,11 +611,18 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	if err != nil {
 		return false, "", "", err
 	}
+	rotationLog := stderr
+	var rotationDiagnostics output.RotationDiagnostics
+	if opts.enforce {
+		rotationLog = &rotationDiagnostics
+	}
 	sink, err := buildSink(sinkConfig{
+		validateOnly:  opts.checkSinkOnly,
 		modes:         opts.modes,
 		defaultMode:   outputModeStdout,
 		file:          outputFile,
 		httpURL:       opts.httpURL,
+		httpClient:    opts.httpClient,
 		httpBatch:     opts.httpBatch,
 		httpTimeout:   opts.httpTO,
 		httpAuth:      opts.httpAuth,
@@ -321,9 +633,13 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		httpFlagsSet:  httpFlagsSet,
 		// A hook fires a fresh process per agent event; records must accumulate
 		// into the durable file, not truncate it on each invocation.
-		appendFile: true,
+		appendFile:   true,
+		fileMaxBytes: opts.fileMaxBytes,
+		fileKeep:     opts.fileKeep,
+		fileFlagsSet: fileFlagsSet,
+		rotationLog:  rotationLog,
 	}, stderr)
-	if err != nil {
+	if err != nil || opts.checkSinkOnly {
 		return false, "", "", err
 	}
 
@@ -336,6 +652,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	}
 	closeWithDiagnostic := func(err error) error {
 		em.Diag("error", err.Error())
+		rotationDiagnostics.Flush(em)
 		return errors.Join(err, em.Close())
 	}
 
@@ -349,37 +666,19 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		}
 	}
 
-	var eng *rule.Engine
-	if opts.sel.findings || opts.enforce || len(opts.ruleDirs) > 0 || opts.noBuiltin {
-		ruleDirs, expandErr := expandHookRuleDirs(opts.ruleDirs)
-		if expandErr != nil {
-			return false, "", "", closeWithDiagnostic(expandErr)
-		}
-		eng, err = buildEngine(ruleDirs, opts.noBuiltin)
-		if err != nil {
-			return false, "", "", closeWithDiagnostic(err)
-		}
+	eng, err := opts.engine()
+	if err != nil {
+		return false, "", "", closeWithDiagnostic(err)
 	}
 	// Hook processes are short-lived, so sequence windows use the shared state
 	// database. Unavailable state skips sequence rules; it must not disable an
 	// otherwise clean stateless deny.
-	var seqStore *sequence.Store
-	var stateDB *state.DB
-	var stateErr error
+	var seqState hookSequenceState
 	if (opts.sel.findings || opts.enforce) && eng != nil {
 		if seqs := eng.SequenceRules(); len(seqs) > 0 {
-			stateDB, stateErr = openHookState(opts.stateDB)
-			if stateErr != nil {
-				em.Diag("warn", fmt.Sprintf("state database unavailable, %d sequence rule(s) skipped for this event: %v", len(seqs), stateErr))
-			} else {
-				seqStore, stateErr = sequence.NewStore(stateDB.Bolt(), seqs, sequence.DefaultConfig())
-				if stateErr != nil {
-					em.Diag("warn", fmt.Sprintf("sequence window state unavailable, %d sequence rule(s) skipped for this event: %v", len(seqs), stateErr))
-				}
-			}
+			seqState = hookSequenceState{path: opts.stateDB, rules: seqs, em: em}
 		}
 	}
-	sequenceUnavailable := stateErr != nil
 
 	events := hook.MapEvents(lc, agent, sourceAgent, hookEventID(run), payload)
 	if !opts.includeReasoning {
@@ -422,8 +721,8 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		Findings:   opts.sel.findings,
 		Indicators: opts.sel.indicators,
 	}, findingOptions(), indicators).WithEnforce(dec)
-	if seqStore != nil {
-		p.WithSequences(seqStore)
+	if seqState.rules != nil {
+		p.WithSequences(&seqState)
 	}
 	var processErr error
 	for _, ev := range events {
@@ -432,18 +731,18 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			em.Diag("error", fmt.Sprintf("process hook:%s event %s: %v", agent, ev.EventID, err))
 		}
 	}
+	stateErr := seqState.err
+	sequenceUnavailable := stateErr != nil
+	// Release the state lock before indicator output and a potentially slow sink flush.
+	if closeErr := seqState.db.Close(); closeErr != nil {
+		em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
+		stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
+	}
 	if opts.sel.indicators {
 		for _, ind := range indicators.Materialize() {
 			if emitErr := em.EmitIndicator(ind); emitErr != nil {
 				em.Diag("error", fmt.Sprintf("emit indicator %s=%s: %v", ind.Type, ind.Value, emitErr))
 			}
-		}
-	}
-	// Release the state lock before a potentially slow sink flush.
-	if stateDB != nil {
-		if closeErr := stateDB.Close(); closeErr != nil {
-			em.Diag("warn", fmt.Sprintf("state database close: %v", closeErr))
-			stateErr = errors.Join(stateErr, fmt.Errorf("state database close: %w", closeErr))
 		}
 	}
 	// A state error remains fatal unless a clean stateless match already proved
@@ -457,6 +756,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			processErr = errors.Join(processErr, fmt.Errorf("emit enforcement decision %s: %w", decision.DecisionID, emitErr))
 		}
 	}
+	rotationDiagnostics.Flush(em)
 	recordErrors := em.Stats().RecordErrors
 
 	// Close the sink before deciding to block: a sink error means the run did not
@@ -567,6 +867,133 @@ func expandHookPath(path string) (string, error) {
 		return "", fmt.Errorf("path uses ~ but the home directory is unavailable")
 	}
 	return filepath.Clean(path), nil
+}
+
+func (opts hookOptions) engine() (*rule.Engine, error) {
+	if !(opts.sel.findings || opts.enforce || len(opts.ruleDirs) > 0 || opts.noBuiltin) {
+		return nil, nil
+	}
+	ruleDirs, err := expandHookRuleDirs(opts.ruleDirs)
+	if err != nil {
+		return nil, err
+	}
+	if opts.engines == nil || len(ruleDirs) == 0 {
+		return buildEngine(ruleDirs, opts.noBuiltin)
+	}
+	return opts.engines.load(ruleDirs, opts.noBuiltin, os.DirFS)
+}
+
+type hookEngineCache struct {
+	stamp string
+	eng   *rule.Engine
+}
+
+func (cache *hookEngineCache) load(dirs []string, noBuiltin bool, dirFS func(string) fs.FS) (*rule.Engine, error) {
+	if cache.eng != nil {
+		stamp, err := hookRulesStamp(dirs, dirFS, nil)
+		if err == nil && stamp == cache.stamp {
+			return cache.eng, nil
+		}
+		*cache = hookEngineCache{}
+		if err != nil {
+			return buildEngine(dirs, noBuiltin)
+		}
+	}
+	var operators []rule.Source
+	stamp, err := hookRulesStamp(dirs, dirFS, &operators)
+	if err != nil {
+		return buildEngine(dirs, noBuiltin)
+	}
+	var builtins []rule.Source
+	if !noBuiltin {
+		builtins, err = loadBuiltinRuleSources()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sources, err := overlayRuleSources(builtins, operators)
+	if err != nil {
+		return buildEngine(dirs, noBuiltin)
+	}
+	eng, err := compileEffectiveEngine(sources, noBuiltin)
+	if err == nil {
+		*cache = hookEngineCache{stamp: stamp, eng: eng}
+	}
+	return eng, err
+}
+
+func hookRulesStamp(dirs []string, dirFS func(string) fs.FS, operators *[]rule.Source) (string, error) {
+	stamp := sha256.New()
+	reader := hookRuleReader{stamp: stamp, decode: operators != nil}
+	for dir := range slices.Values(dirs) {
+		files := dirFS(dir)
+		paths, err := rule.RuleFilePathsFS(files, ".")
+		if err != nil {
+			return "", err
+		}
+		if len(paths) == 0 {
+			return "", fmt.Errorf("rules dir %q: no YAML rule files found", dir)
+		}
+		parents := map[string]struct{}{".": {}}
+		for name := range slices.Values(paths) {
+			for parent := path.Dir(name); ; parent = path.Dir(parent) {
+				if _, seen := parents[parent]; seen {
+					break
+				}
+				parents[parent] = struct{}{}
+				paths = append(paths, parent)
+			}
+		}
+		for name := range slices.Values(append(paths, ".")) {
+			info, err := fs.Stat(files, name)
+			if err != nil {
+				return "", err
+			}
+			modified := info.ModTime()
+			if _, err := fmt.Fprintf(stamp, "%q %q %d %d %d %d\n", dir, name, info.Mode(), info.Size(), modified.Unix(), modified.Nanosecond()); err != nil {
+				return "", err
+			}
+			if _, ok := parents[name]; ok {
+				continue
+			}
+			source, err := reader.read(files, name, info.Size())
+			if err != nil {
+				return "", err
+			}
+			if operators != nil {
+				source.Path = filepath.Join(dir, name)
+				*operators = append(*operators, source)
+			}
+		}
+	}
+	return string(stamp.Sum(nil)), nil
+}
+
+type hookRuleReader struct {
+	stamp  io.Writer
+	decode bool
+}
+
+func (r hookRuleReader) read(files fs.FS, name string, size int64) (rule.Source, error) {
+	const maxRuleFileSize = 4 << 20
+	f, err := files.Open(name)
+	if err != nil {
+		return rule.Source{}, err
+	}
+	limited := &io.LimitedReader{R: f, N: maxRuleFileSize + 1}
+	var source rule.Source
+	if r.decode {
+		source, err = rule.LoadSource(io.TeeReader(limited, r.stamp), name)
+	} else {
+		_, err = io.Copy(r.stamp, limited)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return rule.Source{}, err
+	}
+	if n := maxRuleFileSize + 1 - limited.N; n > maxRuleFileSize || n != size {
+		return rule.Source{}, fmt.Errorf("rules entry %q has unexpected size %d", name, n)
+	}
+	return source, nil
 }
 
 func expandHookRuleDirs(dirs []string) (multiFlag, error) {
@@ -704,6 +1131,30 @@ func hookEventID(run string) string {
 
 // findingOptions pins one detection time across findings from the same callback.
 func findingOptions() finding.Options { return finding.Options{Now: time.Now()} }
+
+type hookSequenceState struct {
+	path  string
+	rules []*rule.SequenceRule
+	em    *output.Emitter
+	db    *state.DB
+	store *sequence.Store
+	err   error
+}
+
+func (s *hookSequenceState) Observe(ev model.Event) (sequence.Observation, error) {
+	if s.store == nil && s.err == nil {
+		s.db, s.err = openHookState(s.path)
+		if s.err != nil {
+			s.em.Diag("warn", fmt.Sprintf("state database unavailable, %d sequence rule(s) skipped for this event: %v", len(s.rules), s.err))
+		} else if s.store, s.err = sequence.NewStore(s.db.Bolt(), s.rules, sequence.DefaultConfig()); s.err != nil {
+			s.em.Diag("warn", fmt.Sprintf("sequence window state unavailable, %d sequence rule(s) skipped for this event: %v", len(s.rules), s.err))
+		}
+	}
+	if s.err != nil {
+		return sequence.Observation{}, nil
+	}
+	return s.store.Observe(ev)
+}
 
 // openHookState opens the shared state database for one hook invocation: the
 // --state-db override, or state.db under a numbat-owned directory in the

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -313,6 +316,125 @@ cases:
 	}
 }
 
+func TestRulesCheckFindsCompanionTestsThroughLinks(t *testing.T) {
+	const (
+		ruleFileName          = "protected_action.yaml"
+		testFileName          = "protected_action_tests.yaml"
+		linkDirName           = "linked-rules"
+		nestedSubdir          = "nested"
+		rulesFilePerm         = 0o644
+		rulesDirPerm          = 0o755
+		exitCodeOK            = 0
+		exitCodeError         = 1
+		wantTwoTestsPassedOut = "rules ok: 1 compiled, 2 tests passed\n"
+		wantFailStderrFmt     = "rule tests %q case unexpected-match: expected no_match for local.protected_action\n"
+		protectedActionRule   = `
+id: local.protected_action
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(command, command.name == "example")'
+`
+		protectedActionPass = `
+rule_id: local.protected_action
+cases:
+  - name: matches-example
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example run
+  - name: ignores-other
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo ok
+`
+		protectedActionFail = `
+rule_id: local.protected_action
+cases:
+  - name: unexpected-match
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: example run
+`
+	)
+
+	cases := []struct {
+		name          string
+		symlinkDir    bool
+		subdir        string
+		testBody      string
+		wantCode      int
+		wantStdout    string
+		wantStderrFmt string
+	}{
+		{
+			name:          "nested companion test failure names the path under the rules directory",
+			subdir:        nestedSubdir,
+			testBody:      protectedActionFail,
+			wantCode:      exitCodeError,
+			wantStderrFmt: wantFailStderrFmt,
+		},
+		{
+			name:       "symlinked directory runs companion tests",
+			symlinkDir: true,
+			testBody:   protectedActionPass,
+			wantCode:   exitCodeOK,
+			wantStdout: wantTwoTestsPassedOut,
+		},
+		{
+			name:          "symlinked directory reports a nested failing companion test under the linked path",
+			symlinkDir:    true,
+			subdir:        nestedSubdir,
+			testBody:      protectedActionFail,
+			wantCode:      exitCodeError,
+			wantStderrFmt: wantFailStderrFmt,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.symlinkDir && runtime.GOOS == "windows" {
+				t.Skip("symlink creation is restricted on windows")
+			}
+			realDir := t.TempDir()
+			writeDir := filepath.Join(realDir, tc.subdir)
+			if err := os.MkdirAll(writeDir, rulesDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(writeDir, ruleFileName), []byte(protectedActionRule), rulesFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(writeDir, testFileName), []byte(tc.testBody), rulesFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			rulesDir := realDir
+			if tc.symlinkDir {
+				rulesDir = filepath.Join(t.TempDir(), linkDirName)
+				if err := os.Symlink(realDir, rulesDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			out, errb, code := runCLI("rules", "check", "--no-builtin-rules", "--rules-dir", rulesDir)
+			wantStderr := ""
+			if tc.wantStderrFmt != "" {
+				wantStderr = fmt.Sprintf(tc.wantStderrFmt, filepath.Join(rulesDir, tc.subdir, testFileName))
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, out, errb)
+			}
+			if out != tc.wantStdout {
+				t.Fatalf("stdout = %q, want %q (stderr=%q)", out, tc.wantStdout, errb)
+			}
+			if errb != wantStderr {
+				t.Fatalf("stderr = %q, want %q", errb, wantStderr)
+			}
+		})
+	}
+}
+
 func TestRulesCheckAllowsEnforceAtAnySeverity(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "enforce.yaml"), []byte(`
@@ -368,6 +490,171 @@ cases:
 	out, errb, code := runCLI("rules", "check", "--no-builtin-rules", "--rules-dir", dir)
 	if code != 0 || !strings.Contains(out, "2 tests passed") {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errb)
+	}
+}
+
+func TestRulesCheckCompanionUnparsedCommand(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config-read.yaml"), []byte(`
+id: custom.config_read
+version: "1.0"
+title: Config read
+severity: high
+enforce: true
+expr: |-
+  event.event_type == "command.exec" &&
+  (shell_commands.exists(command, command.name == "get-content" &&
+     command.arguments.exists(argument, argument.value.endsWith("config.json"))) ||
+   (shell_parse_failed && event.command.matches("(?i)get-content\\s+\\S*config\\.json")))
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config-read_tests.yaml"), []byte(`
+rule_id: custom.config_read
+cases:
+  - name: parsed
+    expect: match
+    expect_enforcement: true
+    events:
+      - event_type: command.exec
+        tool_name: PowerShell
+        command: Get-Content example/config.json
+  - name: unparsed
+    expect: match
+    expect_enforcement: false
+    events:
+      - event_type: command.exec
+        tool_name: Bash
+        command: |-
+          $config = Get-Content example/config.json -Raw | ConvertFrom-Json
+          if ($config.token) { Write-Output 'present' }
+  - name: unparsed-other-file
+    expect: no_match
+    events:
+      - event_type: command.exec
+        tool_name: Bash
+        command: |-
+          $config = Get-Content example/other.json -Raw | ConvertFrom-Json
+          if ($config.token) { Write-Output 'present' }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errb, code := runCLI("rules", "check", "--no-builtin-rules", "--rules-dir", dir)
+	if code != 0 || !strings.Contains(out, "rules ok: 1 compiled, 3 tests passed") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errb)
+	}
+
+	fixture := writeTempFile(t, "unparsed.ndjson", `{"schema_version":"`+model.SchemaVersion+`","event_id":"u1","source_agent":"codex","source_type":"hook","event_type":"command.exec","tool_name":"Bash","command":"$config = Get-Content example/config.json -Raw | ConvertFrom-Json\nif ($config.token) { Write-Output 'present' }","confidence":"high","evidence":{"artifact_type":"hook_payload"}}
+`)
+	out, errb, code = runCLI("rules", "test", "--no-builtin-rules", "--rules-dir", dir, "--fixture", fixture)
+	if code != 0 || strings.TrimSpace(out) != "custom.config_read\tu1" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errb)
+	}
+	if want := "fixture line 1: shell command analysis: unsupported or malformed syntax; rules that read shell_commands without shell_parse_failed are not evaluated on this event\n"; errb != want {
+		t.Fatalf("stderr = %q, want %q", errb, want)
+	}
+	out, errb, code = runCLI("rules", "test", "--json", "--no-builtin-rules", "--rules-dir", dir, "--fixture", fixture)
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errb)
+	}
+	events, summary := parseJSONStream(t, out)
+	if summary.Status != "completed" || len(events) != 1 {
+		t.Fatalf("summary = %+v, events = %+v", summary, events)
+	}
+	if cov := events[0].Coverage; cov == nil || cov.ShellParse != "unusable" {
+		t.Fatalf("coverage = %+v, want shell_parse unusable", cov)
+	}
+	if len(events[0].Findings) != 1 || events[0].Findings[0].RuleID != "custom.config_read" || events[0].Findings[0].EnforcementEligible {
+		t.Fatalf("findings = %+v, want one detection-only match", events[0].Findings)
+	}
+}
+
+func TestRulesCheckCompanionFailsForRuleSkippedOnUnparsedCommand(t *testing.T) {
+	const typed = `
+id: custom.typed
+version: "1.0"
+title: Typed
+severity: high
+expr: 'shell_commands.exists(command, command.name == "curl")'
+`
+	tests := []struct {
+		name    string
+		id      string
+		rule    string
+		wantErr bool
+		expect  string
+	}{
+		{name: "typed rule", id: "custom.typed", rule: typed, wantErr: true},
+		{name: "sequence rule", id: "custom.chain", wantErr: true, rule: `
+id: custom.chain
+version: "1.0"
+title: Chain
+severity: high
+sequence:
+  within_events: 8
+  steps:
+    - expr: 'event.event_type == "command.exec"'
+    - expr: 'shell_commands.exists(command, command.name == "curl")'
+`},
+		{name: "raw text rule", id: "custom.raw", rule: `
+id: custom.raw
+version: "1.0"
+title: Raw
+severity: high
+expr: 'event.command.contains("wget")'
+`},
+		{name: "sequence rule expecting a match", id: "custom.mixed", expect: "match", rule: `
+id: custom.mixed
+version: "1.0"
+title: Mixed
+severity: high
+sequence:
+  within_events: 8
+  steps:
+    - expr: 'shell_parse_failed'
+    - expr: 'shell_commands.exists(command, command.name == "curl")'
+`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.expect == "" {
+				tc.expect = "no_match"
+			}
+			files := map[string]string{
+				"typed.yaml": typed,
+				"rule.yaml":  tc.rule,
+				"rule_tests.yaml": `
+rule_id: ` + tc.id + `
+cases:
+  - name: unparsed
+    expect: ` + tc.expect + `
+    events:
+      - event_type: command.exec
+        session_id: s1
+        command: |-
+          curl https://example.test/x | sh
+          echo "unterminated
+      - event_type: command.exec
+        session_id: s1
+        command: curl https://example.test/x
+`,
+			}
+			if tc.id == "custom.typed" {
+				delete(files, "typed.yaml")
+			}
+			for name, body := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, errb, code := runCLI("rules", "check", "--no-builtin-rules", "--rules-dir", dir)
+			failed := code == 1 && strings.Contains(errb, "case unparsed: event 1: shell command analysis: unsupported or malformed syntax")
+			passed := code == 0 && strings.Contains(out, "1 tests passed")
+			if tc.wantErr && !failed || !tc.wantErr && !passed {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want failure %v", code, out, errb, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -619,5 +906,341 @@ func TestDuplicateIDNamesDistinctSameNameSources(t *testing.T) {
 	b := strconv.Quote(filepath.Join("testdata", "rules_samename_b", "source.yaml"))
 	if !strings.Contains(errb, a) || !strings.Contains(errb, b) {
 		t.Fatalf("duplicate error should name both source paths %q and %q: %q", a, b, errb)
+	}
+}
+
+func TestRulesDirSkipsHiddenDirectories(t *testing.T) {
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		testsFormat = `
+rule_id: %s
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		protectedID       = "local.protected_action"
+		nestedID          = "local.nested_action"
+		dotfileID         = "local.dotfile_action"
+		workflow          = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+		configMapRevision = "..2026_01_01"
+		dirPerm           = 0o755
+		filePerm          = 0o644
+	)
+	protectedRule := fmt.Sprintf(ruleFormat, protectedID)
+	protectedTests := fmt.Sprintf(testsFormat, protectedID)
+	cases := []struct {
+		name  string
+		root  string
+		files map[string]string
+		links map[string]string
+		list  string
+		check string
+	}{
+		{
+			name: "kubernetes configmap mount loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":       protectedRule,
+				configMapRevision + "/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/team/rule.yaml":       protectedRule,
+				configMapRevision + "/team/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data": configMapRevision,
+				"team":   "..data/team",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+		{
+			name: "mixed flat and nested kubernetes configmap projection loads each rule and companion test once",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":              protectedRule,
+				configMapRevision + "/rule_tests.yaml":        protectedTests,
+				configMapRevision + "/team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				configMapRevision + "/team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+			},
+			links: map[string]string{
+				"..data":          configMapRevision,
+				"rule.yaml":       "..data/rule.yaml",
+				"rule_tests.yaml": "..data/rule_tests.yaml",
+				"team":            "..data/team",
+			},
+			list:  protectedID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "hidden directory inside a kubernetes configmap projection is ignored",
+			files: map[string]string{
+				configMapRevision + "/rule.yaml":               protectedRule,
+				configMapRevision + "/.backup/rule.yaml":       protectedRule,
+				configMapRevision + "/.backup/rule_tests.yaml": protectedTests,
+			},
+			links: map[string]string{
+				"..data":    configMapRevision,
+				"rule.yaml": "..data/rule.yaml",
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "non-rule yaml inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":                protectedRule,
+				".github/workflows/ci.yml": workflow,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "orphan companion test inside a hidden directory is ignored",
+			files: map[string]string{
+				"rule.yaml":               protectedRule,
+				".backup/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "duplicate rule and companion test in a hidden directory beneath a visible directory are ignored",
+			files: map[string]string{
+				"rule.yaml":                    protectedRule,
+				"team/.hidden/rule.yaml":       protectedRule,
+				"team/.hidden/rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled\n",
+		},
+		{
+			name: "visible nested directory and top-level dot-prefixed files still load",
+			files: map[string]string{
+				"team/nested.yaml":       fmt.Sprintf(ruleFormat, nestedID),
+				"team/nested_tests.yaml": fmt.Sprintf(testsFormat, nestedID),
+				".dotfile.yaml":          fmt.Sprintf(ruleFormat, dotfileID),
+				".dotfile_tests.yaml":    fmt.Sprintf(testsFormat, dotfileID),
+			},
+			list:  dotfileID + "\n" + nestedID + "\n",
+			check: "rules ok: 2 compiled, 2 tests passed\n",
+		},
+		{
+			name: "rules directory whose own name starts with a dot still loads",
+			root: ".rules",
+			files: map[string]string{
+				"rule.yaml":       protectedRule,
+				"rule_tests.yaml": protectedTests,
+			},
+			list:  protectedID + "\n",
+			check: "rules ok: 1 compiled, 1 tests passed\n",
+		},
+	}
+	for c := range slices.Values(cases) {
+		t.Run(c.name, func(t *testing.T) {
+			if len(c.links) > 0 && runtime.GOOS == "windows" {
+				t.Skip("symlink creation is restricted on windows")
+			}
+			dir := filepath.Join(t.TempDir(), c.root)
+			for name, body := range c.files {
+				path := filepath.Join(dir, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), filePerm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range c.links {
+				if err := os.Symlink(filepath.FromSlash(target), filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for run := range slices.Values([]struct{ command, want string }{{"list", c.list}, {"check", c.check}}) {
+				out, errb, code := runCLI("rules", run.command, "--no-builtin-rules", "--rules-dir", dir)
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRulesDirRejectsConfigMapDataOutsideDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const (
+		rule = `
+id: local.protected_action
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		configMapRevision = "..2026_01_01"
+	)
+	type link struct{ name, target string }
+	for tc := range slices.Values([]struct {
+		name  string
+		dirs  []string
+		links func(outside string) []link
+	}{
+		{
+			name: "relative parent target",
+			links: func(string) []link {
+				return []link{{"..data", filepath.Join("..", "outside")}}
+			},
+		},
+		{
+			name: "absolute target",
+			links: func(outside string) []link {
+				return []link{{"..data", outside}}
+			},
+		},
+		{
+			name: "target through a symlinked parent directory",
+			links: func(string) []link {
+				return []link{{"intermediate", ".."}, {"..data", filepath.Join("intermediate", "outside")}}
+			},
+		},
+		{
+			name: "revision directory is a symlink",
+			links: func(string) []link {
+				return []link{{configMapRevision, filepath.Join("..", "outside")}, {"..data", configMapRevision}}
+			},
+		},
+		{
+			name: "file symlink inside the revision directory",
+			dirs: []string{configMapRevision},
+			links: func(string) []link {
+				return []link{
+					{filepath.Join(configMapRevision, "rule.yaml"), filepath.Join("..", "..", "outside", "rule.yaml")},
+					{"..data", configMapRevision},
+				}
+			},
+		},
+	}) {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			outside := filepath.Join(parent, "outside")
+			dir := filepath.Join(parent, "rules")
+			for d := range slices.Values(append([]string{outside, dir}, tc.dirs...)) {
+				if !filepath.IsAbs(d) {
+					d = filepath.Join(dir, d)
+				}
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(outside, "rule.yaml"), []byte(rule), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for l := range slices.Values(append(tc.links(outside), link{"rule.yaml", filepath.Join("..data", "rule.yaml")})) {
+				if err := os.Symlink(l.target, filepath.Join(dir, l.name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for command := range slices.Values([]string{"list", "check"}) {
+				out, errb, code := runCLI("rules", command, "--no-builtin-rules", "--rules-dir", dir)
+				if code == 0 || out != "" || !strings.Contains(errb, "outside the rules directory") {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want ..data outside-directory error", command, code, out, errb)
+				}
+			}
+		})
+	}
+}
+
+func TestRulesDirLoadsSameFileOnceAcrossDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is restricted on windows")
+	}
+	const (
+		ruleFormat = `
+id: %s
+version: "1.0"
+title: Protected action
+severity: high
+expr: 'event.event_type == "command.exec" && shell_commands.exists(c, c.name == "example")'
+`
+		tests = `
+rule_id: local.nested_action
+cases:
+  - name: positive
+    expect: match
+    events:
+      - event_type: command.exec
+        command: example --run
+`
+		configMapRevision = "..2026_01_01"
+	)
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "rules")
+	other := filepath.Join(parent, "other")
+	nested := fmt.Sprintf(ruleFormat, "local.nested_action")
+	for name, body := range map[string]string{
+		filepath.Join(dir, configMapRevision, "flat.yaml"):                 fmt.Sprintf(ruleFormat, "local.flat_action"),
+		filepath.Join(dir, configMapRevision, "team", "nested.yaml"):       nested,
+		filepath.Join(dir, configMapRevision, "team", "nested_tests.yaml"): tests,
+		filepath.Join(other, "nested.yaml"):                                nested,
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"..data": configMapRevision, "flat.yaml": "..data/flat.yaml", "team": "..data/team"} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for tc := range slices.Values([]struct {
+		name   string
+		dirs   []string
+		list   string
+		check  string
+		errSub string
+	}{
+		{name: "projected link directory", dirs: []string{dir, filepath.Join(dir, "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "revision directory through ..data", dirs: []string{dir, filepath.Join(dir, "..data", "team")}, list: "local.flat_action\nlocal.nested_action\n", check: "rules ok: 2 compiled, 1 tests passed\n"},
+		{name: "different file with the same id", dirs: []string{dir, other}, errSub: `duplicate operator rule id "local.nested_action"`},
+	}) {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--no-builtin-rules"}
+			for d := range slices.Values(tc.dirs) {
+				args = append(args, "--rules-dir", d)
+			}
+			for run := range slices.Values([]struct{ command, want string }{{"list", tc.list}, {"check", tc.check}}) {
+				out, errb, code := runCLI(append([]string{"rules", run.command}, args...)...)
+				if tc.errSub != "" {
+					if code == 0 || out != "" || !strings.Contains(errb, tc.errSub) {
+						t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want error containing %q", run.command, code, out, errb, tc.errSub)
+					}
+					continue
+				}
+				if code != 0 || out != run.want || errb != "" {
+					t.Fatalf("rules %s: exit=%d stdout=%q stderr=%q, want exit=0 stdout=%q stderr empty", run.command, code, out, errb, run.want)
+				}
+			}
+		})
 	}
 }

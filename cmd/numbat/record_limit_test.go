@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/perplexityai/numbat/internal/output"
 )
@@ -129,8 +130,8 @@ func TestMaxRecordBytesScanAndShip(t *testing.T) {
 									}
 									w.WriteHeader(http.StatusOK)
 								}))
-								factory := func() (output.Sink, error) {
-									return output.NewHTTPSink(output.HTTPConfig{URL: receiver.URL})
+								factory := func(ctx context.Context) (output.Sink, error) {
+									return output.NewHTTPSink(output.HTTPConfig{URL: receiver.URL, HTTPClient: shipHTTPClient(ctx, 30*time.Second)})
 								}
 								state := path + ".ship-state"
 								cursor, err := drainAvailable(context.Background(), path, state, newTestShipCursor(), maxShipBatchBytes, factory, io.Discard)

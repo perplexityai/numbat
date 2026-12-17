@@ -67,6 +67,8 @@ func runCollect(args []string, stdout, stderr io.Writer) int {
 	var outputValues multiFlag
 	fs.Var(&outputValues, "output", outputFlagHelp(outputModeStdout))
 	outputFile := fs.String("output-file", "", "destination path (required when --output includes file)")
+	outputFileMaxBytes := fs.Int64("output-file-max-bytes", 0, outputFileMaxBytesHelp)
+	outputFileKeep := fs.Int("output-file-keep", defaultOutputFileKeep, outputFileKeepHelp)
 	httpURL := fs.String("http-url", "", "ingest URL (required when --output includes http)")
 	httpBatch := fs.Int("http-batch-size", 500, "records per HTTP POST")
 	httpTimeout := fs.Duration("http-timeout", 30*time.Second, "HTTP request timeout")
@@ -131,10 +133,13 @@ func runCollect(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	var httpFlagsSet []string
+	var httpFlagsSet, fileFlagsSet []string
 	fs.Visit(func(f *flag.Flag) {
 		if httpOnlyFlags[f.Name] {
 			httpFlagsSet = append(httpFlagsSet, f.Name)
+		}
+		if fileOnlyFlags[f.Name] {
+			fileFlagsSet = append(fileFlagsSet, f.Name)
 		}
 	})
 	sink, err := buildSink(sinkConfig{
@@ -152,7 +157,11 @@ func runCollect(args []string, stdout, stderr io.Writer) int {
 		httpFlagsSet:  httpFlagsSet,
 		// Live telemetry accumulates over the receiver's lifetime; like the hook
 		// path, findings must append to the durable file, not truncate it.
-		appendFile: true,
+		appendFile:   true,
+		fileMaxBytes: *outputFileMaxBytes,
+		fileKeep:     *outputFileKeep,
+		fileFlagsSet: fileFlagsSet,
+		rotationLog:  stderr,
 	}, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "collect: %v\n", err)

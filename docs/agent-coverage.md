@@ -88,7 +88,7 @@ Parser-backed at-rest paths are also the default roots used by `scan` and
 | Cline CLI | deferred SQLite sessions | `${CLINE_DIR:-~/.cline}/hooks/{TaskStart,...,SessionShutdown}`, or `CLINE_HOOKS_DIR` | yes — `PreToolUse` | The current CLI/SDK auto-discovers the global directory and accepts an additional runtime directory through `CLINE_HOOKS_DIR` / `--hooks-dir`; no hook-enable setting is required. numbat installs all current action/lifecycle files except bookkeeping-only `PreCompact`: task start/resume/complete/cancel/error, session shutdown, prompt, and pre/post tool. Project `.cline/hooks` and legacy `.clinerules/hooks` directories can be targeted with `--settings`. The legacy editor directory remains available through `--settings ~/Documents/Cline/Hooks`; its Unix files require the Hooks-tab toggle. |
 | Amp | deferred thread/history storage | `~/.config/amp/plugins/numbat.ts` | yes — `tool.call` | The generated TypeScript plugin uses Amp's stable plugin API. Monitor mode forwards asynchronously; enforce mode waits only at `tool.call` and returns Amp's native `reject-and-continue` response. Reload plugins in Amp after installation. |
 | Auggie | deferred session/task storage | `~/.augment/settings.json` plus generated scripts under `~/.augment/hooks/` | yes — `PreToolUse` | Auggie requires a script path rather than an inline command, so numbat owns explicit `.sh`/`.ps1` wrappers. Unknown strict-JSON keys are preserved; automatic install refuses comments and trailing commas instead of rewriting ambiguous input. Project paths remain available through `--settings`. |
-| Kiro IDE / CLI v3 | deferred local session state | default `~/.kiro/hooks/numbat.json`; CLI-only `${KIRO_HOME}/hooks/numbat.json` override | yes — `PreToolUse` | The default global `v1` file covers Kiro IDE 1.0.182+ and interactive Kiro CLI 2.13.0+ with its opt-in v3 engine (`kiro-cli --v3`); `--no-interactive` v3 runs load it from CLI 2.27.1. `SessionEnd` maps to `session.end` from CLI 2.25.0; numbat ignores it on older hosts, which run that trigger as a per-turn `Stop`. When `KIRO_HOME` is set, install the default IDE file separately with `--settings ~/.kiro/hooks/numbat.json` if both hosts need coverage. Kiro 2.x hook blocks embedded in custom agents are not rewritten. |
+| Kiro IDE / CLI v3 | deferred local session state | default `~/.kiro/hooks/numbat.json`; CLI-only `${KIRO_HOME}/hooks/numbat.json` override | yes — `PreToolUse` | The default global `v1` file covers Kiro IDE 1.0.182+ and interactive Kiro CLI 2.13.0+ with its opt-in v3 engine (`kiro-cli --v3`); `--no-interactive` v3 runs load it from CLI 2.27.1. `SessionEnd` maps to `session.end` from CLI 2.25.0; numbat ignores it on older hosts, which run that trigger as a per-turn `Stop`. When `KIRO_HOME` is set, install the default IDE file separately with `--settings ~/.kiro/hooks/numbat.json` if both hosts need coverage. Kiro 2.x hook blocks embedded in custom agents are not rewritten. At `PreToolUse`, v3 `read_file` maps its string `path` to `file.read`; legacy `fs_read`/`read` operations lists map only their first non-empty path. |
 | Goose | deferred SQLite sessions | `~/.agents/plugins/numbat/{plugin.json,hooks/hooks.json}` | yes — `PreToolUse` | Goose discovers the user-level Open Plugins package automatically. numbat covers session, prompt, tool success/failure, stop, and session-end events; exit code 2 is the clean blocking signal. A plugin listed in Goose `disabledPlugins` will not load. |
 | Kilo Code | deferred SQLite/session storage | `${XDG_CONFIG_HOME:-~/.config}/kilo/plugin/numbat.ts` | yes — `tool.execute.before` | The generated module uses Kilo's current global plugin directory and module descriptor. It works in the CLI and VS Code extension, blocks by throwing only after a clean numbat deny, and otherwise fails open. `KILO_PURE=1` disables external plugins. |
 | OpenHands | deferred conversation/event storage | repository `.openhands/hooks.json` (explicit `--settings` required) | yes — `PreToolUse` | Repository hooks work across OpenHands Cloud, CLI, and local GUI. There is no documented user-global file, so numbat does not include OpenHands in `--agent all`; install with `--agent openhands --settings /repo/.openhands/hooks.json`. |
@@ -195,6 +195,19 @@ The wrapper returns no deny on child failure or its nine-second deadline, while
 OpenClaw itself fails closed on an escaped handler error or host timeout. The
 generated host timeout is ten seconds; full semantics are in
 [enforcement.md](enforcement.md#coverage-limits).
+
+Pi enforcement runs up to two persistent `numbat hook --stream` child processes
+per session (`pre-tool` and `post-tool`, roughly 47 MB of resident memory each
+with the built-in rules) and awaits both `tool_call` and `tool_result` replies for up to 9 seconds while
+failing open (`tool_result` never blocks). A timeout or protocol error sends
+`SIGKILL` and drops queued results; `session_shutdown` resolves queued waiters,
+closes stdin so in-flight writes finish at EOF, and waits for the stream
+children to exit up to the 9-second `SIGKILL` fallback (killing any child still
+closing if the host exits first), dropping queued results that are no longer
+awaited. Restart or reload
+Pi to pick up a new `numbat` binary. Result-before-next-call ordering for
+sequence rules holds across assistant turns, not between sibling parallel tool
+calls preflighted together by Pi.
 
 OpenCode remains monitor-only. OTLP and at-rest inputs cannot block because
 they are not synchronous control paths.

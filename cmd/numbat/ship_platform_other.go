@@ -28,6 +28,8 @@ func openShipInput(path string) (*os.File, error) {
 
 func shipFileIdentity(*os.File) (string, error) { return "", nil }
 
+func shipPathIdentity(string) (string, error) { return "", nil }
+
 func replaceShipState(from, to string) error { return os.Rename(from, to) }
 
 func acquireShipLock(string) (io.Closer, error) {

@@ -17,6 +17,16 @@ const Mask = "[redacted]"
 // tokenPatterns match well-known, self-describing secret token shapes
 // anywhere in a string. They are high-precision and replaced wholesale.
 var tokenPatterns = []*regexp.Regexp{
+	// Jina API keys (documented prefix, observed tail).
+	regexp.MustCompile(`jina_[0-9a-f]{32}[0-9A-Za-z_-]+`),
+	// YTsaurus tokens.
+	regexp.MustCompile(`ytct-[0-9a-f]{4}-[0-9a-f]{32}`),
+	// Context.dev API keys (documented prefix, observed tail).
+	regexp.MustCompile(`ctxt_secret_[0-9a-f]{32}`),
+	// River API keys (documented prefix, observed tail).
+	regexp.MustCompile(`\brv_[0-9A-Za-z]{31}_[0-9A-Za-z]{11}\b`),
+	// Cloudflare API tokens, API keys and Access service tokens.
+	regexp.MustCompile(`\bcf(?:k|ut|at|ast)_[0-9A-Za-z]{48}\b`),
 	// AWS access key id.
 	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
 	// GitHub tokens (classic and fine-grained).
@@ -44,6 +54,8 @@ const urlUserinfoMask = "***"
 // secretKey matches a secret-looking assignment key (env var, JSON field,
 // YAML key). Capture group 1 includes a shell expansion's opening ${, if present.
 const secretKey = `((?:\$\{)?[A-Za-z0-9_."'-]*` + secretKeyTerm + `[A-Za-z0-9_."'-]*)`
+
+const secretFlag = `((?:^|\s)--[A-Za-z0-9-]*` + secretKeyTerm + `(?i:-(?:string|binary|value))?)`
 
 // credentialQueryKeys is the set of URL query-parameter keys that carry
 // credential or signature material — the live-auth params a presigned URL
@@ -529,6 +541,9 @@ var assignPatterns = []assignPattern{
 	// Unquoted value: KEY=value / KEY: value (stops at whitespace, comma,
 	// or closing brace/bracket so it never eats trailing structure).
 	{regexp.MustCompile(secretKey + `(\s*[:=]\s*)([^\s,}\]"']+)()`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+")([^"]*)(")`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+')([^']*)(')`), 1, 2, 3, 4},
+	{regexp.MustCompile(secretFlag + `([ \t]+)([^\s"'-]\S*)()`), 1, 2, 3, 4},
 }
 
 // assignPattern pairs a compiled regex with the submatch indices for the key,

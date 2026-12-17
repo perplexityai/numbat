@@ -35,6 +35,14 @@ func shipFileIdentity(f *os.File) (string, error) {
 	return fmt.Sprintf("%x:%x", uint64(stat.Dev), uint64(stat.Ino)), nil
 }
 
+func shipPathIdentity(path string) (string, error) {
+	var stat syscall.Stat_t
+	if err := syscall.Lstat(path, &stat); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x:%x", uint64(int64(stat.Dev)), stat.Ino), nil
+}
+
 func replaceShipState(from, to string) error { return os.Rename(from, to) }
 
 type unixShipLock struct{ file *os.File }
