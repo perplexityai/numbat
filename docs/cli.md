@@ -416,6 +416,12 @@ IDs so receivers can deduplicate it.
 --output SINK                record sink: stdout, file, or http
                              (repeatable; default stdout; stdout cannot be combined)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (1..1024; default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -527,6 +533,25 @@ The default state file is `<input-file>.ship-state`; override it with
 On rotation, `ship` drains retained, same-directory record files before moving
 to the active file. Keep rotations uncompressed until the state reaches the new
 active file; a segment deleted during an outage cannot be recovered.
+Files rotated by `--output-file-max-bytes` on `collect` or `hook` use
+`<output-file>.<unix-nanoseconds>` names that `ship` drains in order. A
+retained file counts when its first line is a numbat record; a first line over
+the 64 MiB record limit counts only when the file ends with a newline. Rotation
+reserves only regular files with exactly 19 decimal digits after the dot.
+If a retained 19-digit rotated file is unreadable, `ship` logs the error to
+stderr and pauses delivery until it becomes readable so undelivered records are
+not skipped; unreadable same-prefix siblings with other names are ignored
+unless they match the checkpointed file.
+On Unix, append writers without rotation enabled follow the active file after
+a rename, but only writers with rotation enabled check the size limit.
+If rotation fails before the rename, the writer reports the error and keeps
+appending to the active file, which can grow beyond the configured limit. Set
+`--output-file-max-bytes` and `--output-file-keep` (1..1024) so their product
+exceeds peak write throughput multiplied by the longest delivery outage, and
+keep `--poll` well below the time it takes to fill `--output-file-keep`
+segments at peak write rate. Routine pruning of already-drained segments is
+normal; when a checkpointed input is pruned or truncated before `ship` drains
+it, `ship` logs a warning on stderr noting possible loss before re-anchoring.
 Changing the endpoint or losing valid state replays retained records. Receivers
 must tolerate duplicates, using stable record identifiers where present.
 
@@ -566,7 +591,32 @@ contract and environment-only secrets. Failed delivery retries use exponential
 backoff with jitter. `ship` runs until SIGINT or SIGTERM; an in-flight request
 is bounded by `--http-timeout`. During adaptive delivery, a successful in-flight
 request is checkpointed before shutdown, and no further split request starts
-after cancellation is observed.
+after cancellation is observed. After the signal, `ship` makes one final pass
+over the rotated backlog and the active file, so records written since the last
+poll are delivered before it exits. Everything after the first signal, including
+a request already in flight, shares one 20-second deadline, which fits a
+30-second termination grace whatever `--http-timeout` is. At that deadline the
+request still in flight is canceled, its batch is not checkpointed and is sent
+again on the next start, and `ship` exits only after that pass has stopped, so
+it writes no state or diagnostics after releasing the state lock. A second
+SIGINT or SIGTERM sent at least 50 ms after the first terminates `ship` at once;
+signals sent back to back, as in `kill PID; kill PID`, can merge into one.
+
+When shutting down producers (`hook --listen` or `collect`) alongside `ship`,
+stop intake and let producers flush and exit before sending SIGTERM to `ship`
+if every last record must be delivered before exit. If producers and `ship`
+receive SIGTERM together, records flushed before `ship`'s 20-second final pass
+finishes are delivered before exit and any later writes remain on disk for
+recovery on the next `ship` start.
+
+In a typical host setup, one `hook --stream --listen PATH` process per agent
+and lifecycle owns the Unix socket and writes rotating records with
+`--output-file`, `--output-file-max-bytes`, and `--output-file-keep`, while one
+`ship --input-file` process reads that file and its rotations independently and
+owns `--state-file` and HTTP delivery. Use `--listen` when multiple concurrent
+sessions on one host should share one warm process per agent and lifecycle; use
+stdin `--stream` when one caller manages a dedicated child process without a
+socket.
 
 ## hook
 
@@ -647,6 +697,48 @@ below.
                              caller that abandons a response must restart
                              the process. Unavailable for agents with
                              exit-code denials.
+--listen PATH                with --stream, serve the same line protocol on
+                             each connection to a Unix socket at PATH instead
+                             of stdin (Unix only; elsewhere it exits 1).
+                             Connections are served concurrently; payload
+                             handling is serialized. The socket is bound
+                             with mode 0600 under a temporarily tightened
+                             umask, so it is never reachable with a wider
+                             mode, and it is not chmodded by path afterward.
+                             Any local process running as the same user can
+                             connect; place PATH in a directory only that
+                             user can enter. While serving, it holds an
+                             exclusive lock on PATH.lock (created with mode
+                             0600 and left in place), and a start that finds
+                             the lock held exits 1. A socket at PATH is
+                             replaced only when the lock is free and
+                             connecting to it is refused; a live, busy, or
+                             unreachable socket and any other file are
+                             refused. At most 16 connections are
+                             served at once; when all are open, a new one
+                             replaces the connection that has waited longest
+                             for input, between payloads or within a payload
+                             line, and is closed on accept only when every
+                             connection has a payload line read in full and
+                             is evaluating or answering it. Accepting pauses
+                             one millisecond after each replacement, so a
+                             caller that has just connected is read before
+                             it can be replaced in turn. Evaluation has no
+                             deadline of its own, so while it is stalled (for
+                             example on a locked output file or an
+                             unresponsive HTTP sink) 16 callers wait and
+                             later ones are closed on accept unanswered. A
+                             connection is closed after 10 minutes idle
+                             between payloads, when a started payload line
+                             does not arrive within 10 seconds, or when its
+                             response is not read within 10 seconds.
+                             SIGINT or SIGTERM stops accepting, removes the
+                             socket unless PATH no longer names the socket
+                             it bound, lets an exchange already being
+                             evaluated write its response, evaluates no
+                             further payloads (their callers see the
+                             connection close without a response), and exits
+                             0 within 8 seconds.
 --state-db PATH              bbolt file holding live sequence-window state
                              (default $HOME/.numbat/state.db)
 --installed-by NAME          provenance marker written by `hook install`;
@@ -655,6 +747,12 @@ below.
                              (repeatable; default stdout; stdout cannot be combined
                              and is unavailable in enforce mode)
 --output-file PATH           destination path (required when output includes file)
+--output-file-max-bytes N    rotate the output file once it reaches N bytes, to
+                             <output-file>.<unix-nanoseconds> (default 0: never
+                             rotate; Unix only)
+--output-file-keep K         rotated output files to keep when
+                             --output-file-max-bytes is set; older ones are
+                             deleted (1..1024; default 4)
 --rules-dir DIR              operator rules to add or replace by id
                              (repeatable)
 --no-builtin-rules           load only --rules-dir rules
@@ -666,10 +764,12 @@ Enforce mode requires `--emit findings` (or `all`) and a `file` and/or `http`
 sink; stdout output is rejected so operator findings cannot enter the agent's
 control channel. Invalid sink settings are reported on stderr. A one-shot hook
 returns passthrough and exits with `0`; `--stream` exits with `1` before
-reading stdin. Validation does not open the output file
+reading stdin or binding a listener. Validation does not open the output file
 or send HTTP requests. After the sink opens, enforce-mode diagnostics are emitted as
 records on it even when only findings were selected; decision failures return
-only a generic message on hook stderr. For durable capture use
+only a generic message on hook stderr. Enforce mode appends a single rotation
+summary per call when needed, without rotating the file for that summary.
+For durable capture use
 `--output=file`; repeat `--output file --output http` only when you also want a
 direct HTTP delivery attempt. `--emit` has the same record selection as `scan`
 and `collect`. Hook HTTP requests default to a five-second timeout so a slow
@@ -961,12 +1061,17 @@ above document additional scan and timeline conditions.
 
 - `collect` exits `0` after a graceful signal-driven shutdown and `1` for an
   initialization, listener, server, or sink failure.
-- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`,
-  even while delivery is stalled; setup, lock, or state failures return `1`, and
+- `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`
+  after the final pass, even while delivery is stalled; setup, lock, or state failures return `1`, and
   invalid CLI configuration returns `2`.
 - `hook EVENT` returns `0` for passthrough, a structured deny, and handled
   callback errors so those errors fail open. It returns `2` only when the host's
   deny contract uses exit code 2.
-  With `--stream` it returns `1` for rules that fail to load or compile at
-  startup, a failed payload read or response write, an agent with exit-code
-  denials, and, after answering, a payload whose handling panicked.
+  With `--stream` it returns `1` for an invalid flag value, rules that fail to
+  load or compile at startup, a failed payload read or response write, an agent
+  with exit-code denials, and, after answering, a payload whose handling
+  panicked.
+  With `--listen`, a read, write, or panic ends only that connection, and a
+  connection's read or write diagnostic is dropped rather than waited for
+  while stderr is not being read; the server returns `1` for `--listen` without `--stream`, startup rule failures,
+  or a socket it cannot bind, and `0` after a signal-driven shutdown.

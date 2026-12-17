@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestShipOversizedRecordDoesNotWedgeDrain(t *testing.T) {
@@ -271,7 +270,7 @@ func TestShipDrainedIdentityDistinguishesReusedFileID(t *testing.T) {
 		t.Fatal("drained identity ignored replacement content")
 	}
 
-	nextID, err := nextRotatedShipFileID(inputPath, []string{oldDrainedID}, time.Time{})
+	nextID, err := rotatedShipCandidate{}.nextRotatedShipFileID(t.Context(), inputPath, []string{oldDrainedID})
 	if err != nil {
 		t.Fatal(err)
 	}

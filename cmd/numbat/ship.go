@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,13 +28,16 @@ import (
 )
 
 const (
-	defaultShipPoll     = 2 * time.Second
-	maxShipRetryDelay   = time.Minute
-	maxShipBatchBytes   = 4 << 20
-	maxShipRecordBytes  = 64 << 20
-	shipHTTPBufferBytes = maxShipBatchBytes + maxShipRecordBytes
-	shipStateVersion    = 1
-	shipGuardBytes      = 4 << 10
+	defaultShipPoll              = 2 * time.Second
+	defaultShipFinalDrainTimeout = 20 * time.Second
+	maxShipRetryDelay            = time.Minute
+	maxShipBatchBytes            = 4 << 20
+	maxShipRecordBytes           = 64 << 20
+	shipHTTPBufferBytes          = maxShipBatchBytes + maxShipRecordBytes
+	shipStateVersion             = 1
+	shipGuardBytes               = 4 << 10
+	// maxShipDrainedFileIDs bounds each list of segment IDs kept in state.
+	maxShipDrainedFileIDs = 1024
 )
 
 // errShipRecordTooLarge is a sentinel (distinct from a fatal read error) for an
@@ -48,6 +53,13 @@ type shipCheckpoint struct {
 	GuardSHA256       string   `json:"guard_sha256,omitempty"`
 	DestinationSHA256 string   `json:"destination_sha256"`
 	DrainedFileIDs    []string `json:"drained_file_ids,omitempty"`
+	// PassedFileIDs lists the retained segments ordered before an offset-0
+	// checkpoint without a content guard. Such a checkpoint names its file only
+	// by identity, which a newer file can reuse once that file is rotated and
+	// pruned; a segment outside this list shows the file has rotated. An
+	// empty list is kept (omitzero) so it stays distinct from state written
+	// before this field existed.
+	PassedFileIDs []string `json:"passed_file_ids,omitzero"`
 }
 
 // shipCursor retains an acknowledged offset in memory when persisting the
@@ -59,6 +71,14 @@ type shipCursor struct {
 	rotationEOFID     string
 	rotationEOFOffset int64
 	unstableRuns      int
+	maxFileIDs        int
+}
+
+func (c shipCursor) fileIDLimit() int {
+	if c.maxFileIDs > 0 {
+		return c.maxFileIDs
+	}
+	return maxShipDrainedFileIDs
 }
 
 type shipRead struct {
@@ -68,6 +88,8 @@ type shipRead struct {
 	drainedID        string
 	activeFileID     string
 	modTime          time.Time
+	nativeSeq        uint64
+	hasNative        bool
 	rotated          bool
 	reset            bool
 	skippedOversized bool
@@ -83,7 +105,7 @@ type shipSource struct {
 	reset        bool
 }
 
-type shipSinkFactory func() (output.Sink, error)
+type shipSinkFactory func(context.Context) (output.Sink, error)
 
 func runShip(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
@@ -156,23 +178,26 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 
 	// The input batch is already assembled, so let Close perform the only POST.
 	// A line needs at least one byte, making this threshold unreachable here.
-	factory := func() (output.Sink, error) {
-		return buildSink(sinkConfig{
-			modes:         []string{outputModeHTTP},
-			defaultMode:   outputModeHTTP,
-			httpURL:       *httpURL,
-			httpBatch:     maxShipBatchBytes + 1,
-			httpMaxBuffer: shipHTTPBufferBytes,
-			httpTimeout:   *httpTimeout,
-			httpAuth:      *httpAuth,
-			httpSigHeader: *httpSigHeader,
-			httpTSHeader:  *httpTSHeader,
-			allowInsecure: *httpAllowInsecure,
-			gzip:          *httpGzip,
-			httpFlagsSet:  httpFlagsSet,
-		}, stdout)
+	sinkCfg := sinkConfig{
+		modes:         []string{outputModeHTTP},
+		defaultMode:   outputModeHTTP,
+		httpURL:       *httpURL,
+		httpBatch:     maxShipBatchBytes + 1,
+		httpMaxBuffer: shipHTTPBufferBytes,
+		httpTimeout:   *httpTimeout,
+		httpAuth:      *httpAuth,
+		httpSigHeader: *httpSigHeader,
+		httpTSHeader:  *httpTSHeader,
+		allowInsecure: *httpAllowInsecure,
+		gzip:          *httpGzip,
+		httpFlagsSet:  httpFlagsSet,
 	}
-	if s, err := factory(); err != nil {
+	factory := func(ctx context.Context) (output.Sink, error) {
+		cfg := sinkCfg
+		cfg.httpClient = shipHTTPClient(ctx, cfg.httpTimeout)
+		return buildSink(cfg, stdout)
+	}
+	if s, err := buildSink(sinkCfg, stdout); err != nil {
 		fmt.Fprintf(stderr, "ship: %v\n", err)
 		fs.Usage()
 		return 2
@@ -193,26 +218,94 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// A second signal during the final drain terminates the process.
+	context.AfterFunc(ctx, stop)
 	fmt.Fprintf(stderr, "numbat ship: shipping %s to the configured HTTP endpoint (Ctrl-C to stop)\n", *inputPath)
-	return runShipLoop(ctx, *inputPath, *statePath, shipDestinationID(*httpURL), *poll, *maxBatchBytes, factory, stderr)
+	return runShipLoop(ctx, shipRun{
+		inputPath:     *inputPath,
+		statePath:     *statePath,
+		destination:   shipDestinationID(*httpURL),
+		poll:          *poll,
+		maxBatchBytes: *maxBatchBytes,
+		factory:       factory,
+		stderr:        stderr,
+	})
 }
 
-func runShipLoop(ctx context.Context, inputPath, statePath, destination string, poll time.Duration, maxBatchBytes int64, factory shipSinkFactory, stderr io.Writer) int {
-	cursor, err := readShipCursor(statePath, destination)
+type shipRun struct {
+	inputPath         string
+	statePath         string
+	destination       string
+	poll              time.Duration
+	maxBatchBytes     int64
+	factory           shipSinkFactory
+	stderr            io.Writer
+	finalDrainTimeout time.Duration
+}
+
+func (r shipRun) shutdownTimeout() time.Duration {
+	if r.finalDrainTimeout > 0 {
+		return r.finalDrainTimeout
+	}
+	return defaultShipFinalDrainTimeout
+}
+
+type shipTransport func(*http.Request) (*http.Response, error)
+
+func (t shipTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t(r)
+}
+
+type shipResponseBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b shipResponseBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+func shipHTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: shipTransport(func(r *http.Request) (*http.Response, error) {
+		requestCtx, cancel := context.WithCancel(r.Context())
+		stopCancelOnShutdown := context.AfterFunc(ctx, cancel)
+		release := func() {
+			stopCancelOnShutdown()
+			cancel()
+		}
+		resp, err := http.DefaultTransport.RoundTrip(r.WithContext(requestCtx))
+		if err != nil {
+			release()
+			return nil, err
+		}
+		resp.Body = shipResponseBody{ReadCloser: resp.Body, release: release}
+		return resp, nil
+	})}
+}
+
+func runShipLoop(ctx context.Context, run shipRun) int {
+	stderr := run.stderr
+	cursor, err := readShipCursor(run.statePath, run.destination)
 	if err != nil {
-		fmt.Fprintf(stderr, "ship: read state %s: %v\n", statePath, err)
+		fmt.Fprintf(stderr, "ship: read state %s: %v\n", run.statePath, err)
 		return 1
 	}
 	if cursor.resetReason != "" {
 		fmt.Fprintf(stderr, "ship: %s; replaying retained records\n", cursor.resetReason)
 		cursor.resetReason = ""
 	}
+	shutdown, cancel := shipShutdownContext(ctx, run.shutdownTimeout())
+	defer cancel()
+	requests := func(context.Context) (output.Sink, error) {
+		return run.factory(shutdown)
+	}
 	stalled := false
 	failures := 0
 	for {
-		cursor, err = drainAvailable(ctx, inputPath, statePath, cursor, maxBatchBytes, factory, stderr)
+		cursor, err = drainAvailable(ctx, run.inputPath, run.statePath, cursor, run.maxBatchBytes, requests, stderr)
 		if ctx.Err() != nil {
-			return 0
+			return finishShip(shutdown, run, cursor)
 		}
 		switch {
 		case err != nil && !stalled:
@@ -222,10 +315,10 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 			fmt.Fprintln(stderr, "ship: recovered; delivery resumed")
 			stalled = false
 		}
-		delay := poll
+		delay := run.poll
 		if err != nil {
 			failures++
-			delay = shipRetryDelay(poll, failures)
+			delay = shipRetryDelay(run.poll, failures)
 		} else {
 			failures = 0
 		}
@@ -233,10 +326,53 @@ func runShipLoop(ctx context.Context, inputPath, statePath, destination string, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0
+			return finishShip(shutdown, run, cursor)
 		case <-timer.C:
 		}
 	}
+}
+
+type shipShutdownDeadline time.Duration
+
+func (d shipShutdownDeadline) Error() string {
+	return fmt.Sprintf("shutdown deadline %s after the signal", time.Duration(d))
+}
+
+func shipShutdownContext(signaled context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(signaled))
+	stopAfter := context.AfterFunc(signaled, func() {
+		timer := time.AfterFunc(timeout, func() { cancel(shipShutdownDeadline(timeout)) })
+		context.AfterFunc(ctx, func() { timer.Stop() })
+	})
+	return ctx, func() {
+		stopAfter()
+		cancel(context.Canceled)
+	}
+}
+
+func finishShip(ctx context.Context, run shipRun, cursor shipCursor) int {
+	stderr := run.stderr
+	var err error
+	for ctx.Err() == nil {
+		before := cursor
+		cursor, err = drainAvailable(ctx, run.inputPath, run.statePath, cursor, run.maxBatchBytes, run.factory, stderr)
+		if err != nil || !shipCursorMoved(before, cursor) {
+			break
+		}
+	}
+	if deadline, ok := errors.AsType[shipShutdownDeadline](context.Cause(ctx)); ok {
+		fmt.Fprintf(stderr, "ship: final drain stopped at the %v; undelivered records remain in %s\n", deadline, run.inputPath)
+	} else if err != nil {
+		fmt.Fprintf(stderr, "ship: final drain: %v; undelivered records remain in %s\n", err, run.inputPath)
+	}
+	return 0
+}
+
+func shipCursorMoved(before, after shipCursor) bool {
+	return before.checkpoint.FileID != after.checkpoint.FileID ||
+		before.checkpoint.Offset != after.checkpoint.Offset ||
+		before.rotationEOFID != after.rotationEOFID ||
+		before.rotationEOFOffset != after.rotationEOFOffset
 }
 
 func shipRetryDelay(base time.Duration, failures int) time.Duration {
@@ -267,10 +403,13 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 		}
 		cursor.pending = false
 	}
+	if ctx.Err() != nil {
+		return cursor, nil
+	}
 	// A fresh or corrupt-then-empty checkpoint that ignores an on-disk rotated
 	// backlog would silently jump past it; resume the oldest undrained segment.
 	if cursor.checkpoint.FileID == "" && cursor.checkpoint.Offset == 0 && cursor.checkpoint.GuardBytes == 0 {
-		resumed, err := resumeOldestUndrainedRotated(inputPath, &cursor, stderr)
+		resumed, err := cursor.resumeOldestUndrainedRotated(ctx, inputPath, stderr)
 		if err != nil {
 			return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
 		}
@@ -286,6 +425,17 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 		if ctx.Err() != nil {
 			return cursor, nil
 		}
+		moved, err := reanchorShipStart(ctx, inputPath, &cursor)
+		if err != nil {
+			return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
+		}
+		if moved {
+			cursor.pending = true
+			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
+				return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
+			}
+			cursor.pending = false
+		}
 		batch, err := readShipBatch(inputPath, cursor.checkpoint, maxBytes)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -294,14 +444,16 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 			return cursor, fmt.Errorf("read input %s: %w", inputPath, err)
 		}
 		if batch.reset {
-			resumed, err := resumeOldestUndrainedRotated(inputPath, &cursor, stderr)
-			if err != nil {
-				return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
-			}
-			if !resumed {
+			fmt.Fprintf(stderr, "ship: checkpointed input %s at offset %d is no longer available; undelivered records may have been pruned or truncated\n", cmp.Or(cursor.checkpoint.FileID, inputPath), cursor.checkpoint.Offset)
+			resumed, err := cursor.resumeOldestUndrainedRotated(ctx, inputPath, stderr)
+			if err == nil && !resumed {
 				cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)
 				cursor.rotationEOFID = ""
 				cursor.rotationEOFOffset = 0
+				err = cursor.checkpoint.markShipSegmentsPassed(ctx, inputPath, true)
+			}
+			if err != nil {
+				return cursor, fmt.Errorf("scan rotated backlog %s: %w", inputPath, err)
 			}
 			cursor.pending = true
 			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
@@ -343,7 +495,7 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 					cursor.checkpoint.Offset+batch.n,
 					batch.guard,
 				)
-				cursor.checkpoint.DrainedFileIDs = append([]string(nil), drained...)
+				cursor.checkpoint.DrainedFileIDs = keepRotatedDrainedIDs(batch.rotated, drained)
 				cursor.pending = true
 				if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
 					return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
@@ -351,32 +503,19 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 				cursor.pending = false
 				continue
 			}
-			if batch.rotated {
-				if cursor.rotationEOFID == batch.fileID && cursor.rotationEOFOffset == cursor.checkpoint.Offset {
-					drained := appendShipFileID(cursor.checkpoint.DrainedFileIDs, batch.drainedID)
-					nextID, err := nextRotatedShipFileID(inputPath, drained, batch.modTime)
-					if err != nil {
-						return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
-					}
-					if nextID == "" {
-						cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)
-					} else {
-						cursor.checkpoint = newShipCheckpoint(cursor.checkpoint.DestinationSHA256, nextID, 0, nil)
-						cursor.checkpoint.DrainedFileIDs = drained
-					}
-					cursor.pending = true
-					cursor.rotationEOFID = ""
-					cursor.rotationEOFOffset = 0
-					if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
-						return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
-					}
-					cursor.pending = false
-					continue
-				}
-				cursor.rotationEOFID = batch.fileID
-				cursor.rotationEOFOffset = cursor.checkpoint.Offset
+			advanced, err := cursor.leaveDrainedRotation(ctx, inputPath, batch)
+			if err != nil {
+				return cursor, fmt.Errorf("find next rotated input %s: %w", inputPath, err)
 			}
-			return cursor, nil
+			if !advanced {
+				return cursor, nil
+			}
+			cursor.pending = true
+			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
+				return cursor, fmt.Errorf("persist state %s: %w", statePath, err)
+			}
+			cursor.pending = false
+			continue
 		}
 		cursor.rotationEOFID = ""
 		cursor.rotationEOFOffset = 0
@@ -391,7 +530,7 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 				cursor.checkpoint.Offset+int64(len(delivered)),
 				delivered,
 			)
-			cursor.checkpoint.DrainedFileIDs = append([]string(nil), drained...)
+			cursor.checkpoint.DrainedFileIDs = keepRotatedDrainedIDs(batch.rotated, drained)
 			cursor.pending = true
 			if err := writeShipCheckpoint(statePath, cursor.checkpoint); err != nil {
 				return fmt.Errorf("persist state %s: %w", statePath, err)
@@ -403,6 +542,47 @@ func drainAvailable(ctx context.Context, inputPath, statePath string, cursor shi
 			return cursor, err
 		}
 	}
+}
+
+func keepRotatedDrainedIDs(rotated bool, drained []string) []string {
+	if !rotated {
+		return nil
+	}
+	return append([]string(nil), drained...)
+}
+
+func (c *shipCursor) leaveDrainedRotation(ctx context.Context, inputPath string, batch shipRead) (bool, error) {
+	if !batch.rotated {
+		return false, nil
+	}
+	if c.rotationEOFID != batch.fileID || c.rotationEOFOffset != c.checkpoint.Offset {
+		c.rotationEOFID = batch.fileID
+		c.rotationEOFOffset = c.checkpoint.Offset
+		return false, nil
+	}
+	drained := appendShipFileID(c.checkpoint.DrainedFileIDs, batch.drainedID, c.fileIDLimit())
+	current := rotatedShipCandidate{
+		modTime:   batch.modTime,
+		nativeSeq: batch.nativeSeq,
+		hasNative: batch.hasNative,
+	}
+	known := append(append([]string(nil), drained...), c.checkpoint.PassedFileIDs...)
+	nextID, err := current.nextRotatedShipFileID(ctx, inputPath, known)
+	if err != nil {
+		return false, err
+	}
+	if nextID == "" {
+		c.checkpoint = newShipCheckpoint(c.checkpoint.DestinationSHA256, batch.activeFileID, 0, nil)
+	} else {
+		c.checkpoint = newShipCheckpoint(c.checkpoint.DestinationSHA256, nextID, 0, nil)
+	}
+	c.checkpoint.DrainedFileIDs = drained
+	if err := c.checkpoint.markShipSegmentsPassed(ctx, inputPath, nextID == ""); err != nil {
+		return false, err
+	}
+	c.rotationEOFID = ""
+	c.rotationEOFOffset = 0
+	return true, nil
 }
 
 // readShipBatch returns complete NDJSON lines after the checkpoint. File
@@ -485,6 +665,11 @@ func readShipBatch(path string, checkpoint shipCheckpoint, maxBytes int64) (ship
 			return shipRead{}, err
 		}
 	}
+	var nativeSeq uint64
+	var hasNative bool
+	if source.rotated {
+		nativeSeq, hasNative = parseNativeRotatedSeq(filepath.Base(path), filepath.Base(source.file.Name()))
+	}
 	return shipRead{
 		blob:             buf.Bytes(),
 		n:                consumed,
@@ -492,6 +677,8 @@ func readShipBatch(path string, checkpoint shipCheckpoint, maxBytes int64) (ship
 		drainedID:        drainedID,
 		activeFileID:     source.activeFileID,
 		modTime:          info.ModTime(),
+		nativeSeq:        nativeSeq,
+		hasNative:        hasNative,
 		rotated:          source.rotated,
 		skippedOversized: skipped,
 		guard:            skippedGuard,
@@ -577,20 +764,30 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 		}
 		candidatePath := filepath.Join(dir, entry.Name())
 		candidate, err := openShipInput(candidatePath)
+		if errors.Is(err, os.ErrNotExist) {
+			// Pruned since the directory was read.
+			continue
+		}
 		if err != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateID, err := shipFileIdentity(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateDrainedID, err := shipDrainedFileID(candidate)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		if containsShipFileID(checkpoint.DrainedFileIDs, candidateDrainedID) {
@@ -600,7 +797,9 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 		contentMatches, err := shipCheckpointContentMatches(candidate, checkpoint)
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if rotatedCandidateMustNotSkip(base, candidatePath, checkpoint.FileID) {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		identityMatches := checkpoint.FileID != "" && candidateID != "" && checkpoint.FileID == candidateID
@@ -623,81 +822,170 @@ func findRotatedShipInput(activePath string, checkpoint shipCheckpoint) (*os.Fil
 	return nil, "", candidateErr
 }
 
-type rotatedShipCandidate struct {
-	name    string
-	fileID  string
-	modTime time.Time
+func rotatedCandidateMustNotSkip(base, candidatePath, checkpointFileID string) bool {
+	if _, hasNative := parseNativeRotatedSeq(base, filepath.Base(candidatePath)); hasNative {
+		return true
+	}
+	if checkpointFileID == "" {
+		return false
+	}
+	pathID, err := shipPathIdentity(candidatePath)
+	return err == nil && pathID != "" && pathID == checkpointFileID
 }
 
-// nextRotatedShipFileID returns the oldest retained numbat record file that has
-// not already been drained. This keeps a long outage spanning several rotations
-// from jumping directly from the oldest retained file to the active file.
-func nextRotatedShipFileID(activePath string, drained []string, currentModTime time.Time) (string, error) {
+type rotatedShipCandidate struct {
+	name      string
+	fileID    string
+	drainedID string
+	modTime   time.Time
+	nativeSeq uint64
+	hasNative bool
+}
+
+func parseNativeRotatedSeq(base, name string) (uint64, bool) {
+	suffix, ok := strings.CutPrefix(name, base+".")
+	if !ok || len(suffix) != 19 {
+		return 0, false
+	}
+	for i := range len(suffix) {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return 0, false
+		}
+	}
+	seq, err := strconv.ParseUint(suffix, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return seq, true
+}
+
+func rotatedCandidateOrderKey(c rotatedShipCandidate) (int64, int64) {
+	if c.hasNative {
+		return int64(c.nativeSeq / 1_000_000_000), int64(c.nativeSeq % 1_000_000_000)
+	}
+	return c.modTime.Unix(), int64(c.modTime.Nanosecond())
+}
+
+func rotatedCandidateBefore(a, b rotatedShipCandidate) bool {
+	if !b.hasNative && b.modTime.IsZero() {
+		return false
+	}
+	aSec, aNSec := rotatedCandidateOrderKey(a)
+	bSec, bNSec := rotatedCandidateOrderKey(b)
+	if aSec != bSec {
+		return aSec < bSec
+	}
+	return aNSec < bNSec
+}
+
+func rotatedCandidateStrictlyOlder(candidate, current rotatedShipCandidate) bool {
+	if candidate.hasNative && current.hasNative {
+		return candidate.nativeSeq < current.nativeSeq
+	}
+	if current.modTime.IsZero() {
+		return false
+	}
+	return candidate.modTime.Before(current.modTime)
+}
+
+func isShipSiblingEntry(entry os.DirEntry, base string) bool {
+	return entry.Type().IsRegular() && entry.Name() != base && strings.HasPrefix(entry.Name(), base)
+}
+
+// retainedShipSegments lists the retained numbat record files rotated from
+// activePath, oldest first. Candidates that cannot be inspected are reported in
+// the error alongside the ones that could.
+func retainedShipSegments(ctx context.Context, activePath string) ([]rotatedShipCandidate, error) {
 	dir := filepath.Dir(activePath)
 	base := filepath.Base(activePath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var candidates []rotatedShipCandidate
 	var candidateErr error
 	for _, entry := range entries {
-		entryType := entry.Type()
-		if entry.IsDir() || entryType&os.ModeSymlink != 0 ||
-			(entryType != 0 && !entryType.IsRegular()) ||
-			entry.Name() == base || !strings.HasPrefix(entry.Name(), base) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !isShipSiblingEntry(entry, base) {
 			continue
 		}
 		candidatePath := filepath.Join(dir, entry.Name())
+		nativeSeq, hasNative := parseNativeRotatedSeq(base, entry.Name())
 		candidate, err := openShipInput(candidatePath)
+		if errors.Is(err, os.ErrNotExist) {
+			// Pruned since the directory was read.
+			continue
+		}
 		if err != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		candidateID, err := shipFileIdentity(candidate)
+		var candidateDrainedID string
+		if err == nil {
+			candidateDrainedID, err = shipDrainedFileID(candidate)
+		}
 		if err != nil {
 			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
-			continue
-		}
-		candidateDrainedID, err := shipDrainedFileID(candidate)
-		if err != nil {
-			_ = candidate.Close()
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
-			continue
-		}
-		if containsShipFileID(drained, candidateDrainedID) {
-			_ = candidate.Close()
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("identify rotated candidate %s: %w", candidatePath, err))
+			}
 			continue
 		}
 		valid, err := isShipRecordFile(candidate)
 		info, statErr := candidate.Stat()
 		_ = candidate.Close()
 		if err != nil || statErr != nil {
-			candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, errors.Join(err, statErr)))
+			if hasNative {
+				candidateErr = errors.Join(candidateErr, fmt.Errorf("inspect rotated candidate %s: %w", candidatePath, errors.Join(err, statErr)))
+			}
 			continue
 		}
+		if valid {
+			candidates = append(candidates, rotatedShipCandidate{
+				name:      entry.Name(),
+				fileID:    candidateID,
+				drainedID: candidateDrainedID,
+				modTime:   info.ModTime(),
+				nativeSeq: nativeSeq,
+				hasNative: hasNative,
+			})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if rotatedCandidateBefore(candidates[i], candidates[j]) {
+			return true
+		}
+		if rotatedCandidateBefore(candidates[j], candidates[i]) {
+			return false
+		}
+		return candidates[i].name < candidates[j].name
+	})
+	return candidates, candidateErr
+}
+
+// nextRotatedShipFileID returns the oldest retained numbat record file that has
+// not already been drained. This keeps a long outage spanning several rotations
+// from jumping directly from the oldest retained file to the active file.
+func (current rotatedShipCandidate) nextRotatedShipFileID(ctx context.Context, activePath string, drained []string) (string, error) {
+	candidates, candidateErr := retainedShipSegments(ctx, activePath)
+	for _, candidate := range candidates {
 		// A retained file older than the segment just drained is a backup or
 		// duplicate, not the next rotation. Equal timestamps remain eligible so
 		// coarse filesystems favor replay over skipping a segment.
-		if valid && !info.ModTime().Before(currentModTime) {
-			candidates = append(candidates, rotatedShipCandidate{name: entry.Name(), fileID: candidateID, modTime: info.ModTime()})
+		if !containsShipFileID(drained, candidate.drainedID) && !rotatedCandidateStrictlyOlder(candidate, current) {
+			return candidate.fileID, nil
 		}
 	}
-	if len(candidates) == 0 {
-		return "", candidateErr
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].modTime.Equal(candidates[j].modTime) {
-			return candidates[i].name < candidates[j].name
-		}
-		return candidates[i].modTime.Before(candidates[j].modTime)
-	})
-	return candidates[0].fileID, nil
+	return "", candidateErr
 }
 
-func shipBatch(factory shipSinkFactory, blob []byte) error {
-	sink, err := factory()
+func shipBatch(ctx context.Context, factory shipSinkFactory, blob []byte) error {
+	sink, err := factory(ctx)
 	if err != nil {
 		return fmt.Errorf("build sink: %w", err)
 	}
@@ -715,7 +1003,7 @@ func shipBatchAdaptive(ctx context.Context, factory shipSinkFactory, blob []byte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := shipBatch(factory, blob)
+	err := shipBatch(ctx, factory, blob)
 	if err == nil {
 		return acknowledge(blob, false)
 	}
@@ -803,8 +1091,16 @@ func validShipCheckpoint(cp shipCheckpoint, destination string) bool {
 	if cp.Version != shipStateVersion || cp.Offset < 0 || cp.DestinationSHA256 != destination {
 		return false
 	}
-	if len(cp.DrainedFileIDs) > 1024 {
+	if len(cp.DrainedFileIDs) > maxShipDrainedFileIDs || len(cp.PassedFileIDs) > maxShipDrainedFileIDs {
 		return false
+	}
+	if cp.PassedFileIDs != nil && (cp.Offset != 0 || cp.GuardBytes != 0) {
+		return false
+	}
+	for _, id := range cp.PassedFileIDs {
+		if id == "" {
+			return false
+		}
 	}
 	seenFileIDs := make(map[string]struct{}, len(cp.DrainedFileIDs))
 	for _, id := range cp.DrainedFileIDs {

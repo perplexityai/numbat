@@ -112,7 +112,7 @@ func appendRaw(t *testing.T, path string, data []byte) {
 }
 
 func newSinkFactory(url string) shipSinkFactory {
-	return func() (output.Sink, error) {
+	return func(ctx context.Context) (output.Sink, error) {
 		return buildSink(sinkConfig{
 			modes:         []string{outputModeHTTP},
 			defaultMode:   outputModeHTTP,
@@ -121,6 +121,7 @@ func newSinkFactory(url string) shipSinkFactory {
 			httpMaxBuffer: shipHTTPBufferBytes,
 			httpTimeout:   5 * time.Second,
 			httpAuth:      output.AuthNone,
+			httpClient:    shipHTTPClient(ctx, 5*time.Second),
 		}, io.Discard)
 	}
 }
@@ -366,7 +367,11 @@ func TestShipStopsBetweenSplitRequests(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, newSinkFactory(srv.URL), io.Discard)
+	factory := newSinkFactory(srv.URL)
+	requests := func(context.Context) (output.Sink, error) {
+		return factory(t.Context())
+	}
+	cursor, err := drainAvailable(ctx, inputPath, statePath, newTestShipCursor(), maxShipBatchBytes, requests, io.Discard)
 	if !errors.Is(err, context.Canceled) || attempts.Load() != 2 {
 		t.Fatalf("requests=%d err=%v, want cancellation after the first split request", attempts.Load(), err)
 	}
@@ -716,6 +721,39 @@ func TestShipBoundsOversizedRecord(t *testing.T) {
 	partial, err := readShipLine(bufio.NewReader(strings.NewReader("12345")), 4, nil)
 	if !errors.Is(err, errShipRecordTooLarge) || partial.complete {
 		t.Fatalf("partial oversized line=%+v err=%v", partial, err)
+	}
+}
+
+func TestShipBoundsNewlineFreeSiblingScan(t *testing.T) {
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "records.ndjson")
+	if err := os.WriteFile(inputPath, []byte(`{"record_type":"event","event_id":"a"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingPath := inputPath + ".1700000000000000000"
+	if err := os.WriteFile(siblingPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(siblingPath, 2*maxShipRecordBytes); err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := os.Open(siblingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sibling.Close()
+	valid, err := isShipRecordFile(sibling)
+	if err != nil || valid {
+		t.Fatalf("isShipRecordFile = %v, %v; want false, nil", valid, err)
+	}
+	if offset, err := sibling.Seek(0, io.SeekCurrent); err != nil || offset > maxShipRecordBytes+1 {
+		t.Fatalf("probe read %d bytes (err %v), want at most %d", offset, err, maxShipRecordBytes+1)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if candidates, err := retainedShipSegments(ctx, inputPath); !errors.Is(err, context.Canceled) || candidates != nil {
+		t.Fatalf("retainedShipSegments after shutdown = %v, %v; want nil, context.Canceled", candidates, err)
 	}
 }
 
@@ -1111,7 +1149,7 @@ func TestShipDrainsImmediatelyOnStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	go func() {
-		done <- runShipLoop(ctx, inputPath, statePath, testShipDestination, time.Hour, maxShipBatchBytes, newSinkFactory(sink.srv.URL), io.Discard)
+		done <- runShipLoop(ctx, shipRun{inputPath: inputPath, statePath: statePath, destination: testShipDestination, poll: time.Hour, maxBatchBytes: maxShipBatchBytes, factory: newSinkFactory(sink.srv.URL), stderr: io.Discard})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for sink.uniqueDelivered() != 5 {

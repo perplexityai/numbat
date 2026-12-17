@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,12 +12,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perplexityai/numbat/internal/finding"
@@ -62,6 +65,8 @@ func hookUsage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   numbat hook EVENT --agent NAME [output flags]  handle one live integration callback
   numbat hook EVENT --agent NAME --stream        handle one callback per stdin line
+  numbat hook EVENT --agent NAME --stream --listen PATH
+                                                 serve that protocol on a Unix socket
   numbat hook install --agent NAME|all           install numbat's live integrations
   numbat hook uninstall --agent NAME|all         remove numbat-owned live integrations
   numbat hook status [--agent NAME|all]          inspect numbat-owned configuration
@@ -101,6 +106,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	var outputValues multiFlag
 	fs.Var(&outputValues, "output", outputFlagHelp(outputModeStdout)+"; stdout mode writes records to hook stderr and is unavailable in enforce mode")
 	outputFile := fs.String("output-file", "", "destination path (required when --output includes file)")
+	outputFileMaxBytes := fs.Int64("output-file-max-bytes", 0, outputFileMaxBytesHelp)
+	outputFileKeep := fs.Int("output-file-keep", defaultOutputFileKeep, outputFileKeepHelp)
 	httpURL := fs.String("http-url", "", "ingest URL (required when --output includes http)")
 	httpBatch := fs.Int("http-batch-size", 500, "records per HTTP POST")
 	httpTimeout := fs.Duration("http-timeout", defaultHookHTTPTimeout, "HTTP request timeout")
@@ -113,13 +120,14 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 	_ = fs.String("installed-by", "", "provenance marker set by hook install (ignored at runtime)")
 	stateDB := fs.String("state-db", "", "bbolt file holding live sequence-window state (default $HOME/.numbat/state.db)")
 	streamFlag := fs.Bool("stream", false, "handle each stdin line as one EVENT payload and write one response line per input line")
+	listenPath := fs.String("listen", "", "with --stream, serve the stream protocol on each connection to a Unix socket at `PATH` instead of stdin")
 	// Enforcement blocks only a rule marked enforce=true after its decision path
 	// completes cleanly. Unavailable correlation state affects sequence rules only.
 	enforceFlag := fs.Bool("enforce", false, "enforce mode: deny supported pre-action requests when a rule marked enforce=true matches (opt-in; default is monitor: detection-only, never blocks)")
 	var rf ruleFlags
 	rf.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules]")
+		fmt.Fprintln(stderr, "usage: numbat hook EVENT --agent "+hook.AgentUsage()+" [--emit KIND ...] [--content preview|full|raw] [--content-scope all|messages] [--include-reasoning] [--output SINK ...] [--case-id ID] [--rules-dir DIR ...] [--no-builtin-rules] [--stream [--listen PATH]]")
 		printHTTPAuthEnvHelp(stderr, false)
 		fs.PrintDefaults()
 	}
@@ -132,47 +140,67 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 0
 	}
+	invalid := func() int {
+		if *streamFlag {
+			return 1
+		}
+		return 0
+	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(stderr, "hook: unexpected argument %q\n", fs.Arg(0))
-		return 0
+		return invalid()
 	}
 	if *agentFlag == "" {
 		fmt.Fprintln(stderr, "hook: --agent is required ("+hook.AgentUsage()+")")
-		return 0
+		return invalid()
 	}
 	sourceAgent, err := hook.ParseAgent(*agentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	sel, err := parseEmit(emitValues)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	content, err := parseContentMode(*contentFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	scope, err := parseContentScope(*contentScopeFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
 	}
 	if *maxRecordBytes < 0 {
 		fmt.Fprintln(stderr, "hook: --max-record-bytes must be non-negative")
-		return 0
+		return invalid()
 	}
 	if err := validateContentSelection(content, sel); err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
-		return 0
+		return invalid()
+	}
+	if *outputFileMaxBytes < 0 {
+		fmt.Fprintln(stderr, "hook: --output-file-max-bytes must be non-negative")
+		return invalid()
 	}
 	lc, err := hook.ResolveLifecycle(*agentFlag, event)
 	if err != nil {
 		fmt.Fprintf(stderr, "hook: %v\n", err)
 		fs.Usage()
-		return 0
+		return invalid()
+	}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if listenSet && !*streamFlag {
+		fmt.Fprintln(stderr, "hook: --listen requires --stream")
+		return 1
+	}
+	if listenSet && strings.TrimSpace(*listenPath) == "" {
+		fmt.Fprintln(stderr, "hook: --listen requires a socket path")
+		return 1
 	}
 	if *streamFlag && hook.DenyUsesExitCode(*agentFlag) {
 		fmt.Fprintf(stderr, "hook: --stream does not support --agent %s\n", *agentFlag)
@@ -192,6 +220,8 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		stateDB:          *stateDB,
 		modes:            outputValues,
 		file:             *outputFile,
+		fileMaxBytes:     *outputFileMaxBytes,
+		fileKeep:         *outputFileKeep,
 		httpURL:          *httpURL,
 		httpBatch:        *httpBatch,
 		httpTO:           *httpTimeout,
@@ -229,31 +259,211 @@ func runHookEvent(event string, args []string, stdin io.Reader, stdout, stderr i
 		}
 		return 1
 	}
-	frames := bufio.NewReaderSize(stdin, maxHookStdin+1)
-	oversized := false
-	for {
-		frame, err := frames.ReadSlice('\n')
-		if err == io.EOF && len(frame) == 0 {
-			return 0
-		}
-		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
-			fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
-			return 1
-		}
-		if !oversized {
-			var response bytes.Buffer
-			code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), &response, stderr)
-			if _, err := stdout.Write(response.Bytes()); err != nil {
-				fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
-				return 1
-			}
-			if code != 0 {
-				return code
-			}
-		}
-		oversized = err == bufio.ErrBufferFull
+	if *listenPath != "" {
+		return opts.listen(*listenPath, stderr)
+	}
+	return opts.serveStream(streamIO{r: stdin, w: stdout, stderr: stderr})
+}
+
+type streamPeer struct {
+	evaluate *sync.Mutex
+	done     <-chan struct{}
+	conn     interface {
+		SetReadDeadline(time.Time) error
+		SetWriteDeadline(time.Time) error
+	}
+	idle    time.Duration
+	frame   time.Duration
+	write   time.Duration
+	waiting func(idle bool) bool
+}
+
+func (p *streamPeer) stopped() bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
 	}
 }
+
+func (p *streamPeer) readDeadline(d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	return p.conn.SetReadDeadline(time.Now().Add(d))
+}
+
+func (p *streamPeer) writeDeadline() error {
+	if p == nil || p.write <= 0 {
+		return nil
+	}
+	return p.conn.SetWriteDeadline(time.Now().Add(p.write))
+}
+
+func (p *streamPeer) awaitFrame(in *streamFrames, stderr io.Writer) (int, bool) {
+	if p == nil {
+		return 0, true
+	}
+	if in.oversized {
+		return 0, p.awaitInput()
+	}
+	if p.stopped() {
+		return 0, false
+	}
+	err := p.readDeadline(p.idle)
+	if err == nil {
+		err = p.peek(in.frames)
+	}
+	if err == nil {
+		err = p.readDeadline(p.frame)
+	}
+	if err == nil {
+		return 0, true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) || p.stopped() {
+		return 0, false
+	}
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+func (p *streamPeer) peek(frames *bufio.Reader) error {
+	if !p.awaitInput() {
+		return net.ErrClosed
+	}
+	_, err := frames.Peek(1)
+	return err
+}
+
+func (p *streamPeer) awaitInput() bool {
+	return p.waiting == nil || p.waiting(true)
+}
+
+func (p *streamPeer) framed() bool {
+	return p == nil || p.waiting == nil || p.waiting(false)
+}
+
+type streamIO struct {
+	r        io.Reader
+	w        io.Writer
+	stderr   io.Writer
+	diag     io.Writer
+	peer     *streamPeer
+	maxFrame int
+	retain   int
+}
+
+func (s streamIO) diagnostics() io.Writer {
+	if s.diag != nil {
+		return s.diag
+	}
+	return s.stderr
+}
+
+type streamFrames struct {
+	frames    *bufio.Reader
+	frame     []byte
+	oversized bool
+	maxFrame  int
+	retain    int
+}
+
+func (f *streamFrames) next() error {
+	f.frame = f.frame[:0]
+	for {
+		chunk, err := f.frames.ReadSlice('\n')
+		if !f.oversized {
+			f.frame = append(f.frame, chunk[:min(len(chunk), f.maxFrame+1-len(f.frame))]...)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) || len(f.frame) > f.maxFrame {
+			return err
+		}
+	}
+}
+
+func (f *streamFrames) finish(err error) {
+	f.oversized = errors.Is(err, bufio.ErrBufferFull)
+	if cap(f.frame) > f.retain {
+		f.frame = nil
+	}
+}
+
+func (s streamIO) readFailure(err error, n int) (int, bool) {
+	switch {
+	case errors.Is(err, io.EOF) && n == 0:
+		return 0, false
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, bufio.ErrBufferFull):
+		return 0, true
+	case s.peer.stopped():
+		return 0, false
+	}
+	stderr := s.diagnostics()
+	fmt.Fprintf(stderr, "hook: read stream: %v\n", err)
+	return 1, false
+}
+
+func (opts hookOptions) evaluateFrame(s streamIO, frame []byte, response *bytes.Buffer) (int, bool) {
+	if s.peer != nil {
+		s.peer.evaluate.Lock()
+		defer s.peer.evaluate.Unlock()
+		if s.peer.stopped() {
+			return 0, false
+		}
+	}
+	code := opts.respond(bytes.NewReader(bytes.TrimSuffix(frame, []byte("\n"))), response, s.stderr)
+	return code, true
+}
+
+func (opts hookOptions) answerFrame(s streamIO, in *streamFrames) (int, bool) {
+	if in.oversized {
+		return 0, true
+	}
+	var response bytes.Buffer
+	code, evaluated := opts.evaluateFrame(s, in.frame, &response)
+	if !evaluated {
+		return 0, false
+	}
+	err := s.peer.writeDeadline()
+	if err == nil {
+		_, err = s.w.Write(response.Bytes())
+	}
+	if err != nil {
+		stderr := s.diagnostics()
+		fmt.Fprintf(stderr, "hook: write stream response: %v\n", err)
+		return 1, false
+	}
+	return code, code == 0
+}
+
+func (opts hookOptions) serveStream(s streamIO) int {
+	in := &streamFrames{
+		frames:   bufio.NewReader(s.r),
+		maxFrame: cmp.Or(s.maxFrame, maxHookStdin),
+		retain:   cmp.Or(s.retain, hookStreamRetain),
+	}
+	for {
+		if code, ok := s.peer.awaitFrame(in, s.diagnostics()); !ok {
+			return code
+		}
+		err := in.next()
+		if !s.peer.framed() {
+			return 0
+		}
+		if code, ok := s.readFailure(err, len(in.frame)); !ok {
+			return code
+		}
+		if code, ok := opts.answerFrame(s, in); !ok {
+			return code
+		}
+		in.finish(err)
+	}
+}
+
+const hookStreamRetain = 64 << 10
 
 func (opts hookOptions) respond(stdin io.Reader, stdout, stderr io.Writer) (code int) {
 	// At most one control response may reach stdout; Kiro's successful response
@@ -349,6 +559,8 @@ type hookOptions struct {
 	stateDB          string
 	modes            []string
 	file             string
+	fileMaxBytes     int64
+	fileKeep         int
 	httpURL          string
 	httpClient       *http.Client
 	httpBatch        int
@@ -375,11 +587,14 @@ func (opts hookOptions) validateSink() error {
 // handleHook maps one payload through the shared pipeline. A deny is returned
 // only for a clean match on an agent's enforce-capable pre-tool hook.
 func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdin io.Reader, stderr io.Writer, opts hookOptions) (deny bool, reason, denyAgent string, err error) {
-	var httpFlagsSet []string
+	var httpFlagsSet, fileFlagsSet []string
 	if opts.visitFlags != nil {
 		opts.visitFlags.Visit(func(f *flag.Flag) {
 			if httpOnlyFlags[f.Name] {
 				httpFlagsSet = append(httpFlagsSet, f.Name)
+			}
+			if fileOnlyFlags[f.Name] {
+				fileFlagsSet = append(fileFlagsSet, f.Name)
 			}
 		})
 	}
@@ -395,6 +610,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	outputFile, err := expandHookPath(opts.file)
 	if err != nil {
 		return false, "", "", err
+	}
+	rotationLog := stderr
+	var rotationDiagnostics output.RotationDiagnostics
+	if opts.enforce {
+		rotationLog = &rotationDiagnostics
 	}
 	sink, err := buildSink(sinkConfig{
 		validateOnly:  opts.checkSinkOnly,
@@ -413,7 +633,11 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 		httpFlagsSet:  httpFlagsSet,
 		// A hook fires a fresh process per agent event; records must accumulate
 		// into the durable file, not truncate it on each invocation.
-		appendFile: true,
+		appendFile:   true,
+		fileMaxBytes: opts.fileMaxBytes,
+		fileKeep:     opts.fileKeep,
+		fileFlagsSet: fileFlagsSet,
+		rotationLog:  rotationLog,
 	}, stderr)
 	if err != nil || opts.checkSinkOnly {
 		return false, "", "", err
@@ -428,6 +652,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 	}
 	closeWithDiagnostic := func(err error) error {
 		em.Diag("error", err.Error())
+		rotationDiagnostics.Flush(em)
 		return errors.Join(err, em.Close())
 	}
 
@@ -531,6 +756,7 @@ func handleHook(event string, lc hook.Lifecycle, agent, sourceAgent string, stdi
 			processErr = errors.Join(processErr, fmt.Errorf("emit enforcement decision %s: %w", decision.DecisionID, emitErr))
 		}
 	}
+	rotationDiagnostics.Flush(em)
 	recordErrors := em.Stats().RecordErrors
 
 	// Close the sink before deciding to block: a sink error means the run did not

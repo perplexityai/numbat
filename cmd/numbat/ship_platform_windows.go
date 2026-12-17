@@ -22,6 +22,8 @@ func shipFileIdentity(f *os.File) (string, error) {
 	return fmt.Sprintf("%x:%x:%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }
 
+func shipPathIdentity(string) (string, error) { return "", nil }
+
 func replaceShipState(from, to string) error { return winfile.Replace(from, to) }
 
 type windowsShipLock struct{ file *os.File }
