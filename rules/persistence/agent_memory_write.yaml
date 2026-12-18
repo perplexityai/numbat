@@ -1,7 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 id: persistence.agent_memory_write
-version: "1.1"
+version: "1.2"
 enabled: true
 title: Agent memory path targeted
 description: |-
@@ -10,7 +10,10 @@ description: |-
   workspace, and reads topic files on demand. A match does not establish malicious content.
 # Compare literal slash-separated paths; canonical_path leaves symbolic paths unchanged.
 # POSIX coverage is limited to redirects, tee with flag-only options, and option-free
-# cp/mv/install (with an optional leading --). Do not guess sed script/file operands.
+# cp/mv/install (with an optional leading --). cp/mv/install also match a directory
+# target (trailing slash or bare dir name); canonical_path strips the trailing slash,
+# so both forms collapse to the same bare-directory comparison. Do not guess sed
+# script/file operands.
 severity: medium
 expr: |-
   (
@@ -33,7 +36,7 @@ expr: |-
               command.name == "tee" &&
               command.argv.size() > 1 &&
               command.argv.slice(1, command.argv.size()).all(arg,
-                !arg.startsWith("-") || arg in ["--", "-a", "--append", "-i", "--ignore-interrupts"]
+                !arg.startsWith("-") || arg in ["--", "-a", "--append", "-i", "--ignore-interrupts", "-p"]
               ) &&
               command.argv.slice(1, command.argv.size()).exists(arg,
                 canonical_path(arg).matches("^([^\\\\$`]+/)?\\.agents/memory/[^\\\\$`]+$")
@@ -46,7 +49,7 @@ expr: |-
               lists.range(command.argv.size()).all(i,
                 i == 0 || !command.argv[i].startsWith("-") || (i == 1 && command.argv[i] == "--")
               ) &&
-              canonical_path(command.argv[command.argv.size() - 1]).matches("^([^\\\\$`]+/)?\\.agents/memory/[^\\\\$`]+$")
+              canonical_path(command.argv[command.argv.size() - 1]).matches("^([^\\\\$`]+/)?\\.agents/memory(/[^\\\\$`]+)?$")
             )
           )
         )
