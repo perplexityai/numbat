@@ -20,12 +20,14 @@ func TestInferCommandDialectControlFlow(t *testing.T) {
 	}{
 		{`if (true); then printf marker; fi`, dialectPOSIX},
 		{`while (false); do printf marker; done`, dialectPOSIX},
+		{`while ($false); do printf marker; done`, dialectPOSIX},
 		{`for ((i=0;i<1;i++)); do printf marker; done`, dialectPOSIX},
 		{`if ($x -eq 1) { Write-Output marker }`, dialectPowerShell},
 		{`elseif ($x -eq 1) { Write-Output marker }`, dialectPowerShell},
 		{`foreach ($x in 1,2) { Write-Output marker }`, dialectPowerShell},
 		{`for ($i=0; $i -lt 1; $i++) { Write-Output marker }`, dialectPowerShell},
 		{`while ($false) { Write-Output marker }`, dialectPowerShell},
+		{`while ($ready) { Get-Date }`, dialectPowerShell},
 		{`switch ($x) { 1 { Write-Output marker } }`, dialectPowerShell},
 		{`Set-Content output.txt marker`, dialectPowerShell},
 	} {
