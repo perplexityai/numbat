@@ -550,7 +550,8 @@ var systemApplicationsDir = "/Applications"
 
 // detectMuseDesktop reports whether Muse Desktop is installed or has run for
 // this user. The bundle identifier, not the app name, is the signal: a bundle
-// named Muse.app with another identifier is not Muse Desktop.
+// named Muse.app with another identifier is not Muse Desktop, and a renamed
+// bundle (e.g. "Muse 2.app") with the right identifier still counts.
 func detectMuseDesktop(home string) bool {
 	for _, rel := range []string{
 		"Library/Application Support/" + museDesktopBundleID,
@@ -560,17 +561,67 @@ func detectMuseDesktop(home string) bool {
 			return true
 		}
 	}
+	if filePresent(filepath.Join(home, "Library/Preferences", museDesktopBundleID+".plist")) {
+		return true
+	}
 	for _, apps := range []string{systemApplicationsDir, filepath.Join(home, "Applications")} {
-		if bundleHasID(filepath.Join(apps, "Muse.app", "Contents", "Info.plist"), museDesktopBundleID) {
+		if anyBundleHasID(apps, museDesktopBundleID) {
 			return true
 		}
 	}
 	return false
 }
 
-// bundleHasID reports whether an Info.plist names the bundle identifier. Binary
-// plists store ASCII strings verbatim, so a byte search covers both plist forms
-// without a parser. The read is bounded.
+// filePresent reports whether path exists and is not a directory (a symlink
+// to a file counts, since os.Stat follows it).
+func filePresent(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// museAppSubdirDepth bounds how many levels of subfolder anyBundleHasID looks
+// through below an Applications directory: the bundle itself, or one level
+// of subfolder, since some installers group it under a vendor- or
+// suite-named directory.
+const museAppSubdirDepth = 1
+
+// anyBundleHasID reports whether any .app bundle under dir, or nested one
+// subfolder level deeper, names the given bundle identifier. The bundle's
+// file name is never the signal, so a renamed app is still found.
+func anyBundleHasID(dir, id string) bool {
+	return bundleSearch(dir, id, museAppSubdirDepth)
+}
+
+func bundleSearch(dir, id string, remainingSubdirDepth int) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".app") {
+			if bundleHasID(filepath.Join(path, "Contents", "Info.plist"), id) {
+				return true
+			}
+			continue
+		}
+		if remainingSubdirDepth > 0 && bundleSearch(path, id, remainingSubdirDepth-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// bundleHasID reports whether an Info.plist names the bundle identifier as a
+// complete value, not merely as a substring: an identifier character
+// (letter, digit, '.', '-', or '_') immediately before or after a match means
+// it belongs to a longer identifier instead, such as the "com.meta.endo.helper"
+// helper process or an unrelated "xcom.meta.endo". Binary plists store ASCII
+// strings verbatim, so a byte search covers both plist forms without a
+// parser. The read is bounded.
 func bundleHasID(plistPath, id string) bool {
 	f, err := os.Open(plistPath)
 	if err != nil {
@@ -578,7 +629,34 @@ func bundleHasID(plistPath, id string) bool {
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	return err == nil && bytes.Contains(data, []byte(id))
+	return err == nil && containsIdentifierToken(data, []byte(id))
+}
+
+// isIdentifierByte reports whether b can appear inside a reverse-DNS bundle
+// identifier segment.
+func isIdentifierByte(b byte) bool {
+	return b == '.' || b == '-' || b == '_' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// containsIdentifierToken reports whether needle occurs in data with no
+// identifier byte immediately before or after the match, so a longer
+// identifier that merely starts or ends with needle does not count.
+func containsIdentifierToken(data, needle []byte) bool {
+	for start := 0; start <= len(data); {
+		i := bytes.Index(data[start:], needle)
+		if i < 0 {
+			return false
+		}
+		i += start
+		before := i == 0 || !isIdentifierByte(data[i-1])
+		after := i+len(needle) == len(data) || !isIdentifierByte(data[i+len(needle)])
+		if before && after {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 // row computes the report row for one descriptor from read-only on-disk signals.

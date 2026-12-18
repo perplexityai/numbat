@@ -916,7 +916,14 @@ func TestAgentsMalformedConfigWiredError(t *testing.T) {
 
 func writeMuseBundle(t *testing.T, appsDir, bundleID string) {
 	t.Helper()
-	dir := filepath.Join(appsDir, "Muse.app", "Contents")
+	writeMuseBundleAt(t, filepath.Join(appsDir, "Muse.app"), bundleID)
+}
+
+// writeMuseBundleAt writes an Info.plist naming bundleID at appPath/Contents,
+// regardless of the bundle's file name or nesting under appsDir.
+func writeMuseBundleAt(t *testing.T, appPath, bundleID string) {
+	t.Helper()
+	dir := filepath.Join(appPath, "Contents")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -979,6 +986,18 @@ func TestAgentsListsMuseDesktopWhenDetected(t *testing.T) {
 		{"user Applications bundle", func(t *testing.T, home string) {
 			writeMuseBundle(t, filepath.Join(home, "Applications"), "com.meta.endo")
 		}},
+		{"renamed bundle", func(t *testing.T, home string) {
+			writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Muse 2.app"), "com.meta.endo")
+		}},
+		{"bundle nested one subfolder deep", func(t *testing.T, home string) {
+			writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Meta", "Muse.app"), "com.meta.endo")
+		}},
+		{"preferences plist", func(t *testing.T, home string) {
+			mustMkdir(t, filepath.Join(home, "Library", "Preferences"))
+			if err := os.WriteFile(filepath.Join(home, "Library", "Preferences", "com.meta.endo.plist"), []byte("bplist00"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1018,6 +1037,46 @@ func TestAgentsDoesNotMistakeAnotherMuseAppForMuseDesktop(t *testing.T) {
 		if _, ok := museDesktopRow(agentsJSON(t, args...)); ok {
 			t.Errorf("agents %v listed Muse Desktop for a bundle with a different identifier", args)
 		}
+	}
+}
+
+// A longer identifier that merely starts or ends with the Muse Desktop
+// bundle ID, such as its own helper process or an unrelated app whose plist
+// happens to contain the string as a substring, must not match: the ID has
+// to appear as a complete token, not a prefix or suffix of a longer one.
+func TestAgentsDoesNotMatchMuseDesktopIDAsSubstring(t *testing.T) {
+	cases := []struct {
+		name string
+		id   string
+	}{
+		{"longer suffix", "com.meta.endo.helper"},
+		{"longer prefix", "xcom.meta.endo"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			writeMuseBundle(t, systemApplicationsDir, tc.id)
+			writeMuseBundle(t, filepath.Join(home, "Applications"), tc.id)
+
+			for _, args := range [][]string{nil, {"--all"}} {
+				if _, ok := museDesktopRow(agentsJSON(t, args...)); ok {
+					t.Errorf("agents %v listed Muse Desktop for identifier %q, want a complete-token match only", args, tc.id)
+				}
+			}
+		})
+	}
+}
+
+// Bundle search stops after one subfolder level, so it does not walk an
+// arbitrarily deep Applications tree.
+func TestAgentsDoesNotFindMuseDesktopBundleTooDeep(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Meta", "Nested", "Muse.app"), "com.meta.endo")
+
+	if _, ok := museDesktopRow(agentsJSON(t)); ok {
+		t.Error("agents listed Muse Desktop for a bundle nested more than one subfolder deep")
 	}
 }
 
