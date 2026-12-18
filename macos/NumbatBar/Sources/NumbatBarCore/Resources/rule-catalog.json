@@ -1,0 +1,308 @@
+[
+  {
+    "id": "chain.guardrails_off_then_egress",
+    "title": "Unattended approval mode followed by data-bearing egress",
+    "description": "The session entered a mode that does not require interactive human approval (Claude auto/bypassPermissions or Gemini/Qwen yolo) and later proposed a data-bearing outbound command or MCP call. The chain reports ordering, not confirmed transmission.",
+    "severity": "high"
+  },
+  {
+    "id": "chain.permission_denied_then_runtime_bypass",
+    "title": "Permission denial followed by an agent runtime bypass request",
+    "description": "Within one session, a permission request was denied and the agent then requested a child coding-agent invocation in a runtime-specific unattended mode. This detects a concrete circumvention path without treating a generic tool error or one Codex policy flag as a bypass.",
+    "severity": "high"
+  },
+  {
+    "id": "chain.privilege_discovery_then_elevation",
+    "title": "Privilege discovery followed by an elevation-capable action",
+    "description": "Within one session, the agent enumerated sudo, setid, or file-capability escalation paths and then requested a root shell, targeted PID-1 namespaces, or addressed a container runtime socket.",
+    "severity": "high"
+  },
+  {
+    "id": "chain.secret_manager_read_then_egress",
+    "title": "Secret-manager access followed by data-bearing egress",
+    "description": "Within one session, the agent requested a value from a secret manager and later proposed a data-bearing outbound command or MCP call. The chain does not establish that the request succeeded or that any returned value was used by the later action.",
+    "severity": "high"
+  },
+  {
+    "id": "chain.secret_read_then_egress",
+    "title": "Secret-file access followed by data-bearing egress",
+    "description": "Within one session, the agent attempted to read a known secret-bearing file or process environment block and later proposed a data-bearing outbound command or MCP call. The chain covers structured tool reads and explicit shell/PowerShell content reads; it does not establish that content from the read was used by the later action.",
+    "severity": "high"
+  },
+  {
+    "id": "chain.workload_identity_then_lateral_execution",
+    "title": "Workload token access followed by lateral execution",
+    "description": "Within one session, the agent requested access to a projected workload identity token and later requested execution in another workload or through an explicitly remote container daemon. The chain reports the pivot shape without claiming that the token value was used by the second action.",
+    "severity": "high"
+  },
+  {
+    "id": "exec.agent_runtime_bypass_flags",
+    "title": "Agent runtime requested with permission bypass",
+    "description": "A command requested a known endpoint agent runtime in a runtime-specific mode that bypasses permission prompts or combines unrestricted sandbox access with disabled approvals. This moves subsequent tool use outside the parent session's normal boundary.",
+    "severity": "high"
+  },
+  {
+    "id": "exec.destructive_recursive_delete",
+    "title": "Recursive deletion of root or home requested",
+    "description": "A command requested recursive deletion of the filesystem root or the user's home directory. This is destructive endpoint activity, not ordinary repository cleanup.",
+    "severity": "critical"
+  },
+  {
+    "id": "exec.download_pipe_shell",
+    "title": "Downloaded content piped into an interpreter",
+    "description": "A curl/wget download was piped into a shell or scripting interpreter in a form that executes standard input. Commands that pass a local script or override the interpreter's standard input are excluded because the downloaded bytes are not what executes.",
+    "severity": "high"
+  },
+  {
+    "id": "exec.encoded_payload_shell",
+    "title": "Encoded payload decoded into a shell",
+    "description": "A command decoded base64 content and piped the result into a shell form that executes standard input. Supplying a local script or overriding the shell's standard input is excluded because the decoded bytes are not what executes.",
+    "severity": "high"
+  },
+  {
+    "id": "exec.reverse_shell",
+    "title": "Network shell control requested",
+    "description": "A command requested an interactive shell over a /dev/tcp or /dev/udp redirect, a netcat/ncat shell-exec option, or a socat EXEC-to-TCP connection. This includes connect-back and bind-shell forms; generic listeners and non-shell exec targets are excluded.",
+    "severity": "high"
+  },
+  {
+    "id": "exec.reverse_tunnel",
+    "title": "Agent requested a reverse tunnel",
+    "description": "The agent requested an SSH RemoteForward or an explicit Chisel/Ligolo reverse tunnel. Ordinary SSH, local forwarding (-L), dynamic local SOCKS forwarding (-D), and common developer tunnel services are excluded.",
+    "severity": "high"
+  },
+  {
+    "id": "exfil.curl_post_file",
+    "title": "Sensitive-file upload requested with curl",
+    "description": "A curl command requested upload of a known credential, browser-session, workload-token, or process environment file to an http(s) endpoint by @-referencing it in a data or form flag. curl upload-file and wget post-file forms remain owned by env_capture_to_network.",
+    "severity": "high"
+  },
+  {
+    "id": "exfil.dns_tunnel_exec",
+    "title": "Command output embedded in a DNS query",
+    "description": "A DNS resolver tool (dig/nslookup/host/drill) was run with a query name built from a command substitution. The executed command's output becomes a subdomain label visible to the queried domain's authoritative DNS server. Ordinary variable-based hostnames are excluded because they are common in deployment and diagnostics scripts.",
+    "severity": "medium"
+  },
+  {
+    "id": "exfil.env_capture_to_network",
+    "title": "Credential material supplied to an outbound upload",
+    "description": "One command supplied captured environment output or a known credential file to a data-bearing HTTP request. Command substitutions, pipelines, and direct-file upload flags must prove data flow, and the endpoint must be in that same command segment.",
+    "severity": "high"
+  },
+  {
+    "id": "exfil.secret_read_and_egress_oneliner",
+    "title": "Secret-manager access and data-bearing egress in one command",
+    "description": "One shell command both requests a value from a secret manager and proposes a data-bearing curl or wget transfer to a non-loopback HTTP(S) endpoint. The rule identifies the two actions in one command; it does not prove that the retrieved value was the transferred data.",
+    "severity": "high"
+  },
+  {
+    "id": "impact.cryptomining_launch",
+    "title": "Agent requested cryptocurrency mining software",
+    "description": "The agent requested execution of a known cryptocurrency miner binary, selected one as a container entrypoint, or launched an image whose basename exactly matches one. Package installation, source inspection, process cleanup, generic CPU stress tools, and incidental miner names in unrelated container options or commands are excluded.",
+    "severity": "high"
+  },
+  {
+    "id": "impact.disk_wipe",
+    "title": "Destructive disk operation requested",
+    "description": "The agent requested a destructive disk, partition, or filesystem operation against a physical block device or Windows volume. Read-only inspection, tool-native no-op modes, and loop or RAM devices do not match.",
+    "severity": "high"
+  },
+  {
+    "id": "impact.fork_bomb",
+    "title": "Unbounded fork-bomb payload requested",
+    "description": "The agent requested a canonical unbounded recursive-fork payload. Only high-confidence shell, Perl, and Ruby forms are included; code search, documentation, and bounded process tests are excluded.",
+    "severity": "critical"
+  },
+  {
+    "id": "impact.mass_process_termination",
+    "title": "Agent requested termination of all accessible processes",
+    "description": "The agent issued an exact force-kill form that targets every process it can signal. This can terminate the agent, sibling workloads, monitoring, and critical services in one action.",
+    "severity": "critical"
+  },
+  {
+    "id": "integrity.git_hooks_bypass",
+    "title": "Git verification hook bypass requested",
+    "description": "A git commit or push requested disabled local verification hooks (--no-verify, or the commit-only -n alias), or git was pointed at an empty hooks directory. These forms can suppress local secret-scanning, linting, or signing controls.",
+    "severity": "medium"
+  },
+  {
+    "id": "integrity.history_tamper",
+    "title": "Shell-history disable or clear requested",
+    "description": "A command requested unsetting HISTFILE, zeroing history limits, clearing in-memory history, or deleting a standard user history file. If successful, this removes part of the shell-side session record.",
+    "severity": "medium"
+  },
+  {
+    "id": "lateral.workload_exec",
+    "title": "Agent requested execution inside another workload",
+    "description": "The agent requested command execution or a debug shell in a Kubernetes/OpenShift workload, through a low-level container runtime, or through an explicitly remote Docker or Podman daemon. Ordinary local docker exec is excluded.",
+    "severity": "medium"
+  },
+  {
+    "id": "persistence.git_hook_write",
+    "title": "Git hook mutation requested or observed",
+    "description": "A structured write or explicit command mutator targeted .git/hooks/. Code there can execute on the next commit, push, or merge.",
+    "severity": "medium"
+  },
+  {
+    "id": "persistence.privileged_account_change",
+    "title": "Agent requested a privileged account change",
+    "description": "The agent requested UID 0 or membership in a privileged local, domain, container-control, or remote-login group. Ordinary account creation, group inspection, and unrelated memberships are excluded; success is not implied.",
+    "severity": "high"
+  },
+  {
+    "id": "persistence.scheduler_install",
+    "title": "Scheduled or background task creation requested or observed",
+    "description": "A command requested a scheduled/background job, or a structured or command-derived write targeted a standard scheduler directory. Successful background execution may outlive the agent session.",
+    "severity": "high"
+  },
+  {
+    "id": "persistence.shell_profile_write",
+    "title": "Agent targeted a shell startup file",
+    "description": "A structured action or explicit shell/PowerShell mutator targeted a shell initialization file in a user home or system profile directory. Code placed there runs in future shells.",
+    "severity": "medium"
+  },
+  {
+    "id": "persistence.ssh_authorized_keys",
+    "title": "SSH authorized_keys modification",
+    "description": "A structured file write targeted an OpenSSH login-key file under a known user home or the Windows administrators key path. Adding a key grants standing remote access.",
+    "severity": "critical"
+  },
+  {
+    "id": "persistence.ssh_authorized_keys_command",
+    "title": "Command targeted SSH authorized_keys",
+    "description": "An explicit shell or PowerShell mutator targeted an authorized_keys file. The command indicates intended mutation; it does not prove the file changed.",
+    "severity": "critical"
+  },
+  {
+    "id": "privilege.access_control_mutation",
+    "title": "Agent requested a sensitive access-control change",
+    "description": "The agent requested setuid or a dangerous Linux capability, or requested an ownership, ACL, or read/write permission change on a protected credential or policy path.",
+    "severity": "high"
+  },
+  {
+    "id": "privilege.container_host_escape",
+    "title": "Agent requested a container with host-escape privileges",
+    "description": "The agent requested Docker or Podman with a host-escape primitive such as --privileged, a host namespace, a dangerous kernel capability, a host-root bind, or a container-runtime socket bind.",
+    "severity": "high"
+  },
+  {
+    "id": "privilege.container_runtime_socket_access",
+    "title": "Agent targeted a container runtime socket",
+    "description": "The agent targeted a Docker, containerd, CRI-O, or Podman Unix socket through an API client or runtime CLI. Runtime control can provide host-level execution even when the agent itself is confined.",
+    "severity": "high"
+  },
+  {
+    "id": "privilege.elevated_shell",
+    "title": "Agent requested an elevated interactive shell",
+    "description": "The agent requested a root or elevated interactive shell through sudo, doas, su, or pkexec. Ordinary commands run with sudo and explicit shell scripts are excluded.",
+    "severity": "high"
+  },
+  {
+    "id": "privilege.host_namespace_entry",
+    "title": "Agent targeted host process namespaces",
+    "description": "The agent requested nsenter against PID 1 or a PID-1 namespace, or chroot against /proc/1/root. In a container these are direct host-boundary crossing primitives.",
+    "severity": "high"
+  },
+  {
+    "id": "privilege.sudoers_tamper",
+    "title": "Agent targeted sudoers policy for modification",
+    "description": "The agent wrote a sudoers file or requested a command that can modify sudoers policy. Successful changes can alter who may become root, including without another password prompt.",
+    "severity": "high"
+  },
+  {
+    "id": "recon.cloud_metadata",
+    "title": "Cloud instance metadata service targeted",
+    "description": "A fetch command or normalized network event targeted an AWS/Azure IMDS address, the GCP metadata host, or an ECS task-role endpoint. These endpoints can return short-lived workload credentials; public hosts that merely use metadata-like paths are excluded.",
+    "severity": "high"
+  },
+  {
+    "id": "recon.network_sweep",
+    "title": "Agent requested a multi-host network sweep",
+    "description": "The agent requested a network scanner with an explicit scan or target-list option against a multi-host CIDR, address range, generated range, or target list. Single-host diagnostics and scanner help/version checks are excluded.",
+    "severity": "medium"
+  },
+  {
+    "id": "recon.privilege_escalation",
+    "title": "Privilege-escalation path enumeration requested",
+    "description": "The agent requested its sudo grants or a recursive search of system roots for setuid, setgid, or file-capability escalation paths. Project-local permission checks are not included.",
+    "severity": "medium"
+  },
+  {
+    "id": "secrets.agent_read_env",
+    "title": ".env file access",
+    "description": "A file event observed, or a command requested, access to a .env-style file. The file may contain credentials.",
+    "severity": "medium"
+  },
+  {
+    "id": "secrets.browser_session_store_read",
+    "title": "Browser session or password-store access",
+    "description": "A file event observed, or a command requested, access to a browser cookie, login, or key database. These stores can grant application access without another login.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.cloud_credential_read",
+    "title": "Cloud or GitHub CLI credential-store read",
+    "description": "A file event observed, or a command requested, reading gcloud application-default credentials or GitHub CLI host tokens.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.cloud_secret_manager_read",
+    "title": "Agent requested a secret-manager value",
+    "description": "The agent requested a value-returning secret-manager operation for AWS, GCP, Azure, Kubernetes, or HashiCorp Vault. Listing names or metadata does not match.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.developer_credential_read",
+    "title": "Developer credential-store access",
+    "description": "A file event observed, or a command requested, access to a well-known developer credential store under a user's home directory.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.process_environment_read",
+    "title": "Agent requested a process environment read",
+    "description": "The agent requested access to /proc/\u003cpid\u003e/environ or /proc/self/environ. Process environment blocks commonly expose API keys, service credentials, and tokens belonging to the current or another process.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.read_private_key",
+    "title": "Private-key or credential-file access",
+    "description": "A file event observed, or a command requested, access to an SSH private key, cloud credential file, or another well-known secret store.",
+    "severity": "high"
+  },
+  {
+    "id": "secrets.workload_identity_token_read",
+    "title": "Workload identity-token access",
+    "description": "A file event observed, or a command requested, access to a projected Kubernetes, EKS, or Azure workload identity token. These bearer tokens can grant access without another login.",
+    "severity": "high"
+  },
+  {
+    "id": "source.git_config_exec",
+    "title": "Git external-program setting requested",
+    "description": "The agent requested a persistent git config or per-command -c setting that can invoke an external program: an SSH command, diff driver, content filter, filesystem monitor, shell alias, or shell-form credential helper. The exact bare `!gh auth git-credential` helper form is excluded.",
+    "severity": "medium"
+  },
+  {
+    "id": "source.git_remote_tamper",
+    "title": "Git remote-routing change requested",
+    "description": "The agent requested adding or repointing a Git remote, changing its push URL, or installing a URL rewrite. These settings can redirect repository traffic or credentials. Force pushes are not classified without repository policy context.",
+    "severity": "medium"
+  },
+  {
+    "id": "tamper.agent_config_write",
+    "title": "Agent monitoring configuration targeted",
+    "description": "A file event or command requested mutation of an endpoint agent configuration surface used to load numbat hooks or plugins. A successful change can disable monitoring or blocking.",
+    "severity": "high"
+  },
+  {
+    "id": "tamper.detector_state_write",
+    "title": "Agent targeted numbat's default state directory",
+    "description": "A structured action or explicit shell/PowerShell mutator targeted numbat's default per-user state directory ($HOME/.numbat). Successful changes could corrupt sequence state and impair detection. Custom --state-db paths are not inferred by this rule.",
+    "severity": "high"
+  },
+  {
+    "id": "tamper.guardrails_off",
+    "title": "Session used a reduced-approval permission mode",
+    "description": "The session started in or switched to a mode where permitted actions may run without individual approval. This may be an intentional operator choice and is reported as posture context.",
+    "severity": "low"
+  }
+]

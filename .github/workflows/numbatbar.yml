@@ -1,0 +1,52 @@
+name: numbatbar
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "macos/NumbatBar/**"
+      - "rules/**"
+      - ".github/workflows/numbatbar.yml"
+  pull_request:
+    paths:
+      - "macos/NumbatBar/**"
+      - "rules/**"
+      - ".github/workflows/numbatbar.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    name: swift test
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: swift test
+        working-directory: macos/NumbatBar
+        run: swift test
+
+      - name: build app and snapshot renderer
+        working-directory: macos/NumbatBar
+        run: swift build -c release
+
+  rule-catalog:
+    name: rule catalog in sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.10"
+          check-latest: true
+
+      - name: go test rulecatalog
+        run: go test ./macos/NumbatBar/tools/rulecatalog/
