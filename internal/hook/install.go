@@ -416,8 +416,29 @@ func encodedPowerShellCommand(binary string, args []string) string {
 		script.WriteString(powerShellQuote(arg))
 	}
 	script.WriteString("; exit $LASTEXITCODE")
-	return windowsCommandQuote(systemPowerShellPath()) +
+	return windowsCommandHead(systemPowerShellPath()) +
 		" -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encodePowerShell(script.String())
+}
+
+// windowsShellSpecialChars are characters that cmd.exe, PowerShell, or Git Bash
+// treat specially in an unquoted command name.
+const windowsShellSpecialChars = " \t\"'`$&|<>^%!;,=()[]{}@#*?"
+
+// windowsCommandHead renders the executable at the head of a Windows hook
+// command string. Agents run these strings through different shells: Codex uses
+// its session shell, which is PowerShell on Windows, while others use cmd.exe or
+// Git Bash. PowerShell parses a quoted path at the head of a command as a string
+// expression, so the flags after it are a parse error and the hook never runs.
+// Bash removes the backslashes from an unquoted Windows path. A path that needs
+// no quoting is therefore emitted unquoted with forward slashes, which all three
+// shells run as a command. A path that does need quoting keeps the quoted form,
+// which cmd.exe and Git Bash accept.
+func windowsCommandHead(path string) string {
+	slashed := strings.ReplaceAll(path, `\`, "/")
+	if slashed == "" || strings.ContainsAny(slashed, windowsShellSpecialChars) {
+		return windowsCommandQuote(path)
+	}
+	return slashed
 }
 
 func powerShellQuote(s string) string {

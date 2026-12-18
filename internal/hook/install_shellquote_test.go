@@ -119,7 +119,7 @@ func TestWindowsCommandBuilderEncodesExactArguments(t *testing.T) {
 	url := `https://ingest.example/numbat?node=%COMPUTERNAME%&mode=full`
 	cmd := buildHookCommand("windows", binary, "codex-pre-tool", AgentCodex,
 		[]string{"--output-file", output, "--http-url", url}, true)
-	wantPrefix := windowsCommandQuote(systemPowerShellPath()) +
+	wantPrefix := windowsCommandHead(systemPowerShellPath()) +
 		" -NoLogo -NoProfile -NonInteractive -EncodedCommand "
 	if !strings.HasPrefix(cmd, wantPrefix) {
 		t.Fatalf("Windows command did not use absolute encoded PowerShell: %q", cmd)
@@ -152,6 +152,43 @@ func TestWindowsCommandBuilderEncodesExactArguments(t *testing.T) {
 	foreignFirst := fmt.Sprintf(`{"foreign":%q,"numbat":%q}`, foreign, cmd)
 	if !isNumbatHookCommand(foreignFirst) {
 		t.Fatal("numbat marker after a foreign encoded command was not recognized")
+	}
+}
+
+func TestWindowsCommandHeadIsUnquotedForAStandardSystemPath(t *testing.T) {
+	const want = `C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`
+	if got := windowsCommandHead(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`); got != want {
+		t.Fatalf("windowsCommandHead = %q, want %q", got, want)
+	}
+	cmd := buildHookCommand("windows", trickyBinary, "codex-pre-tool", AgentCodex, nil, false)
+	if strings.HasPrefix(cmd, `"`) {
+		t.Fatalf("Windows hook command quotes the PowerShell executable, which PowerShell parses as a string: %q", cmd)
+	}
+	if !isNumbatHookCommand(cmd) {
+		t.Fatalf("Windows hook command is not recognized as numbat-owned: %q", cmd)
+	}
+	// Commands written by earlier releases keep the quoted head and must stay
+	// recognized, so status and uninstall still find them.
+	legacy := windowsCommandQuote(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`) +
+		cmd[strings.Index(cmd, " -NoLogo"):]
+	if !isNumbatHookCommand(legacy) {
+		t.Fatalf("legacy quoted Windows hook command is not recognized as numbat-owned: %q", legacy)
+	}
+}
+
+func TestWindowsCommandHeadQuotesPathsThatNeedQuoting(t *testing.T) {
+	for _, path := range []string{
+		`D:\Windows Server\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:\Win&dows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:\Win(dows)\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:\Win%dows%\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:\Win'dows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`C:\Win$dows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		"",
+	} {
+		if got, want := windowsCommandHead(path), windowsCommandQuote(path); got != want {
+			t.Errorf("windowsCommandHead(%q) = %q, want the quoted form %q", path, got, want)
+		}
 	}
 }
 
