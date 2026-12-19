@@ -927,10 +927,62 @@ func writeMuseBundleAt(t *testing.T, appPath, bundleID string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Binary plists store ASCII strings verbatim; this is enough for the check.
-	body := append([]byte("bplist00"), []byte("\x00CFBundleIdentifier\x00"+bundleID+"\x00")...)
-	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), body, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), binaryPlistWithString(bundleID), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// binaryPlistWithString returns the bytes of a minimal binary plist object
+// stream holding id as a length-prefixed ASCII string, followed immediately by
+// another short string. Real binary plists pack objects back to back, so the
+// byte after a value is the next object's marker, a letter for short strings
+// ("R" for a 2-byte string); a matcher that requires a non-identifier byte
+// after the value misses every real Info.plist.
+func binaryPlistWithString(id string) []byte {
+	marker := []byte{0x50 | byte(len(id))}
+	if len(id) >= 15 {
+		marker = []byte{0x5F, 0x10, byte(len(id))}
+	}
+	body := append([]byte("bplist00"), marker...)
+	body = append(body, id...)
+	return append(body, 'R', 'e', 'n')
+}
+
+// Muse Desktop's own Info.plist is a binary plist in which the bundle
+// identifier is immediately followed by the next object's marker byte. It must
+// be detected from that real layout, and from an XML plist.
+func TestAgentsDetectsMuseDesktopFromRealPlistLayouts(t *testing.T) {
+	cases := map[string][]byte{
+		"binary, next object follows":   binaryPlistWithString("com.meta.endo"),
+		"binary, marker then id then T": append(append([]byte("bplist00\x5d"), "com.meta.endo"...), 'T', 'A', 'P', 'P', 'L'),
+		"xml":                           []byte("<?xml version=\"1.0\"?><plist><dict><key>CFBundleIdentifier</key><string>com.meta.endo</string></dict></plist>"),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			dir := filepath.Join(systemApplicationsDir, "Muse.app", "Contents")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "Info.plist"), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := museDesktopRow(agentsJSON(t)); !ok {
+				t.Error("agents did not list Muse Desktop for an installed bundle")
+			}
+		})
+	}
+}
+
+// A team-prefixed access group is a different string that merely ends with the
+// bundle identifier; it is not the bundle's own identifier.
+func TestAgentsDoesNotMatchTeamPrefixedMuseDesktopID(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	writeMuseBundle(t, systemApplicationsDir, "V9WTTPBFK9.com.meta.endo")
+	if _, ok := museDesktopRow(agentsJSON(t)); ok {
+		t.Error("agents listed Muse Desktop for a team-prefixed identifier")
 	}
 }
 

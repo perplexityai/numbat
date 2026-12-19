@@ -615,13 +615,14 @@ func bundleSearch(dir, id string, remainingSubdirDepth int) bool {
 	return false
 }
 
-// bundleHasID reports whether an Info.plist names the bundle identifier as a
-// complete value, not merely as a substring: an identifier character
-// (letter, digit, '.', '-', or '_') immediately before or after a match means
-// it belongs to a longer identifier instead, such as the "com.meta.endo.helper"
-// helper process or an unrelated "xcom.meta.endo". Binary plists store ASCII
-// strings verbatim, so a byte search covers both plist forms without a
-// parser. The read is bounded.
+// bundleHasID reports whether an Info.plist holds the bundle identifier as a
+// complete string value, not merely as a substring: "com.meta.endo.helper" (a
+// helper process) or "V9WTTPBFK9.com.meta.endo" (a team-prefixed access group)
+// do not count. Both plist forms are matched without a parser: an XML plist
+// by its <string> element, a binary plist by its length-prefixed ASCII string
+// marker. The marker, not the next byte, bounds a binary string, because
+// binary plists pack objects back to back with no separator. The read is
+// bounded.
 func bundleHasID(plistPath, id string) bool {
 	f, err := os.Open(plistPath)
 	if err != nil {
@@ -629,34 +630,27 @@ func bundleHasID(plistPath, id string) bool {
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	return err == nil && containsIdentifierToken(data, []byte(id))
+	return err == nil && containsPlistString(data, id)
 }
 
-// isIdentifierByte reports whether b can appear inside a reverse-DNS bundle
-// identifier segment.
-func isIdentifierByte(b byte) bool {
-	return b == '.' || b == '-' || b == '_' ||
-		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-// containsIdentifierToken reports whether needle occurs in data with no
-// identifier byte immediately before or after the match, so a longer
-// identifier that merely starts or ends with needle does not count.
-func containsIdentifierToken(data, needle []byte) bool {
-	for start := 0; start <= len(data); {
-		i := bytes.Index(data[start:], needle)
-		if i < 0 {
-			return false
-		}
-		i += start
-		before := i == 0 || !isIdentifierByte(data[i-1])
-		after := i+len(needle) == len(data) || !isIdentifierByte(data[i+len(needle)])
-		if before && after {
-			return true
-		}
-		start = i + 1
+// containsPlistString reports whether data holds id as one whole plist string
+// value, in XML or binary form.
+func containsPlistString(data []byte, id string) bool {
+	if bytes.Contains(data, []byte("<string>"+id+"</string>")) {
+		return true
 	}
-	return false
+	// Binary plist: an ASCII string is 0x5N followed by N bytes for N < 15, or
+	// 0x5F followed by an integer object (0x10 + one byte) for the length.
+	var marker []byte
+	switch n := len(id); {
+	case n < 15:
+		marker = []byte{0x50 | byte(n)}
+	case n < 256:
+		marker = []byte{0x5F, 0x10, byte(n)}
+	default:
+		return false
+	}
+	return bytes.Contains(data, append(marker, id...))
 }
 
 // row computes the report row for one descriptor from read-only on-disk signals.
