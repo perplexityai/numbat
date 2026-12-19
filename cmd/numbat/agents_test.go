@@ -913,3 +913,372 @@ func TestAgentsMalformedConfigWiredError(t *testing.T) {
 		t.Errorf("wired = %q, want an error/unknown state for an unreadable config", claude.Wired)
 	}
 }
+
+func writeMuseBundle(t *testing.T, appsDir, bundleID string) {
+	t.Helper()
+	writeMuseBundleAt(t, filepath.Join(appsDir, "Muse.app"), bundleID)
+}
+
+// writeMuseBundleAt writes an Info.plist naming bundleID at appPath/Contents,
+// regardless of the bundle's file name or nesting under appsDir.
+func writeMuseBundleAt(t *testing.T, appPath, bundleID string) {
+	t.Helper()
+	dir := filepath.Join(appPath, "Contents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), infoPlist(bundleID), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// binaryPlist encodes a top-level dictionary of ASCII string pairs as a
+// bplist00 file the way macOS writes one: objects packed back to back, a
+// trailing offset table, and the 32-byte trailer. Real Info.plist files have
+// this shape, so a matcher that works on neighbouring bytes instead of the
+// object structure misses them.
+func binaryPlist(pairs ...[2]string) []byte {
+	asciiString := func(v string) []byte {
+		if len(v) < 15 {
+			return append([]byte{0x50 | byte(len(v))}, v...)
+		}
+		return append([]byte{0x5F, 0x10, byte(len(v))}, v...)
+	}
+	n := len(pairs)
+	out := []byte("bplist00")
+	offsets := []int{len(out)}
+	out = append(out, 0xD0|byte(n))
+	for i := 0; i < n; i++ { // key refs, then value refs; object 0 is the dict
+		out = append(out, byte(1+i))
+	}
+	for i := 0; i < n; i++ {
+		out = append(out, byte(1+n+i))
+	}
+	for _, p := range pairs {
+		offsets = append(offsets, len(out))
+		out = append(out, asciiString(p[0])...)
+	}
+	for _, p := range pairs {
+		offsets = append(offsets, len(out))
+		out = append(out, asciiString(p[1])...)
+	}
+	tableAt := len(out)
+	for _, off := range offsets {
+		out = append(out, byte(off))
+	}
+	trailer := make([]byte, 32)
+	trailer[6], trailer[7] = 1, 1
+	trailer[15] = byte(len(offsets))
+	trailer[31] = byte(tableAt)
+	return append(out, trailer...)
+}
+
+func infoPlist(id string) []byte {
+	return binaryPlist([2]string{"CFBundleName", "Muse"}, [2]string{"CFBundleIdentifier", id}, [2]string{"CFBundleExecutable", "Muse"})
+}
+
+// Muse Desktop's own Info.plist is a binary plist in which the bundle
+// identifier is immediately followed by the next object's marker byte. It must
+// be detected from that real layout, and from an XML plist.
+func TestAgentsDetectsMuseDesktopFromRealPlistLayouts(t *testing.T) {
+	cases := map[string][]byte{
+		"binary": infoPlist("com.meta.endo"),
+		"xml": []byte("<?xml version=\"1.0\"?><plist><dict><key>CFBundleName</key><string>Muse</string>" +
+			"<key>CFBundleIdentifier</key>\n\t<string>com.meta.endo</string></dict></plist>"),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			dir := filepath.Join(systemApplicationsDir, "Muse.app", "Contents")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "Info.plist"), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := museDesktopRow(agentsJSON(t)); !ok {
+				t.Error("agents did not list Muse Desktop for an installed bundle")
+			}
+		})
+	}
+}
+
+// The identifier must be the bundle's own CFBundleIdentifier. The same string
+// under another key is something else (an access group, a URL name, a helper's
+// parent), and truncated or corrupt plists are not matches.
+func TestAgentsRequiresMuseDesktopIDUnderCFBundleIdentifier(t *testing.T) {
+	good := infoPlist("com.meta.endo")
+	cases := map[string][]byte{
+		"binary, other key": binaryPlist([2]string{"CFBundleURLName", "com.meta.endo"}, [2]string{"CFBundleIdentifier", "com.example.other"}),
+		"xml, other key": []byte("<plist><dict><key>CFBundleURLName</key><string>com.meta.endo</string>" +
+			"<key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>"),
+		"binary, truncated":   good[:len(good)-10],
+		"binary, header only": []byte("bplist00"),
+		"binary, bad trailer": append(append([]byte{}, good[:len(good)-32]...), make([]byte, 32)...),
+		"binary, no dict ref": binaryPlist(),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			dir := filepath.Join(systemApplicationsDir, "Muse.app", "Contents")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "Info.plist"), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := museDesktopRow(agentsJSON(t)); ok {
+				t.Error("agents listed Muse Desktop although the bundle's CFBundleIdentifier is not com.meta.endo")
+			}
+		})
+	}
+}
+
+// A team-prefixed access group is a different string that merely ends with the
+// bundle identifier; it is not the bundle's own identifier.
+func TestAgentsDoesNotMatchTeamPrefixedMuseDesktopID(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	writeMuseBundle(t, systemApplicationsDir, "V9WTTPBFK9.com.meta.endo")
+	if _, ok := museDesktopRow(agentsJSON(t)); ok {
+		t.Error("agents listed Muse Desktop for a team-prefixed identifier")
+	}
+}
+
+type agentsJSONRow struct {
+	Agent     string `json:"agent"`
+	Supported bool   `json:"supported"`
+	Present   bool   `json:"present"`
+	Detected  bool   `json:"detected"`
+	AtRest    string `json:"at_rest"`
+	Hook      string `json:"hook"`
+	Wired     string `json:"wired"`
+	SetupHint string `json:"setup_hint"`
+}
+
+func agentsJSON(t *testing.T, args ...string) []agentsJSONRow {
+	t.Helper()
+	out, errb, code := runCLI(append([]string{"agents", "--format", "json"}, args...)...)
+	if code != 0 {
+		t.Fatalf("agents %v exit = %d (stderr=%s)", args, code, errb)
+	}
+	var rows []agentsJSONRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("decode json: %v\n%s", err, out)
+	}
+	return rows
+}
+
+func museDesktopRow(rows []agentsJSONRow) (agentsJSONRow, bool) {
+	for _, r := range rows {
+		if r.Agent == "Muse Desktop" {
+			return r, true
+		}
+	}
+	return agentsJSONRow{}, false
+}
+
+// Muse Desktop has no parser or hook, so it is listed from a presence signal
+// alone and flagged unsupported. Each signal is checked independently.
+func TestAgentsListsMuseDesktopWhenDetected(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, home string)
+	}{
+		{"application support directory", func(t *testing.T, home string) {
+			mustMkdir(t, filepath.Join(home, "Library", "Application Support", "com.meta.endo"))
+		}},
+		{"caches directory", func(t *testing.T, home string) {
+			mustMkdir(t, filepath.Join(home, "Library", "Caches", "com.meta.endo"))
+		}},
+		{"system Applications bundle", func(t *testing.T, home string) {
+			writeMuseBundle(t, systemApplicationsDir, "com.meta.endo")
+		}},
+		{"user Applications bundle", func(t *testing.T, home string) {
+			writeMuseBundle(t, filepath.Join(home, "Applications"), "com.meta.endo")
+		}},
+		{"renamed bundle", func(t *testing.T, home string) {
+			writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Muse 2.app"), "com.meta.endo")
+		}},
+		{"bundle nested one subfolder deep", func(t *testing.T, home string) {
+			writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Meta", "Muse.app"), "com.meta.endo")
+		}},
+		{"preferences plist", func(t *testing.T, home string) {
+			mustMkdir(t, filepath.Join(home, "Library", "Preferences"))
+			if err := os.WriteFile(filepath.Join(home, "Library", "Preferences", "com.meta.endo.plist"), []byte("bplist00"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			tc.setup(t, home)
+
+			for _, args := range [][]string{nil, {"--all"}} {
+				row, ok := museDesktopRow(agentsJSON(t, args...))
+				if !ok {
+					t.Fatalf("agents %v: Muse Desktop not listed", args)
+				}
+				if row.Supported || !row.Present || !row.Detected {
+					t.Errorf("agents %v: row flags = %+v, want unsupported but present and detected", args, row)
+				}
+				if row.Hook != "none" || row.Wired != "n/a" || !strings.Contains(row.AtRest, "unsupported") || !strings.Contains(row.SetupHint, "unsupported") {
+					t.Errorf("agents %v: row must say unsupported with no hook or wiring: %+v", args, row)
+				}
+			}
+			out, _, _ := runCLI("agents")
+			if !strings.Contains(out, "Muse Desktop") || !strings.Contains(out, "unsupported") {
+				t.Errorf("text output missing the unsupported Muse Desktop row:\n%s", out)
+			}
+		})
+	}
+}
+
+// The bundle identifier, not the app name, is the signal, so an unrelated
+// Muse.app must never be reported as Muse Desktop.
+func TestAgentsDoesNotMistakeAnotherMuseAppForMuseDesktop(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	writeMuseBundle(t, systemApplicationsDir, "com.example.somethingelse")
+	writeMuseBundle(t, filepath.Join(home, "Applications"), "com.example.somethingelse")
+
+	for _, args := range [][]string{nil, {"--all"}} {
+		if _, ok := museDesktopRow(agentsJSON(t, args...)); ok {
+			t.Errorf("agents %v listed Muse Desktop for a bundle with a different identifier", args)
+		}
+	}
+}
+
+// A longer identifier that merely starts or ends with the Muse Desktop
+// bundle ID, such as its own helper process or an unrelated app whose plist
+// happens to contain the string as a substring, must not match: the ID has
+// to appear as a complete token, not a prefix or suffix of a longer one.
+func TestAgentsDoesNotMatchMuseDesktopIDAsSubstring(t *testing.T) {
+	cases := []struct {
+		name string
+		id   string
+	}{
+		{"longer suffix", "com.meta.endo.helper"},
+		{"longer prefix", "xcom.meta.endo"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			writeMuseBundle(t, systemApplicationsDir, tc.id)
+			writeMuseBundle(t, filepath.Join(home, "Applications"), tc.id)
+
+			for _, args := range [][]string{nil, {"--all"}} {
+				if _, ok := museDesktopRow(agentsJSON(t, args...)); ok {
+					t.Errorf("agents %v listed Muse Desktop for identifier %q, want a complete-token match only", args, tc.id)
+				}
+			}
+		})
+	}
+}
+
+// Bundle search stops after one subfolder level, so it does not walk an
+// arbitrarily deep Applications tree.
+func TestAgentsDoesNotFindMuseDesktopBundleTooDeep(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	writeMuseBundleAt(t, filepath.Join(systemApplicationsDir, "Meta", "Nested", "Muse.app"), "com.meta.endo")
+
+	if _, ok := museDesktopRow(agentsJSON(t)); ok {
+		t.Error("agents listed Muse Desktop for a bundle nested more than one subfolder deep")
+	}
+}
+
+// Unsupported rows are inventory of what is present. When nothing is detected
+// they must not appear even under --all, which stays the supported matrix.
+func TestAgentsOmitsUnsupportedRowsWhenAbsent(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	rows := agentsJSON(t, "--all")
+	if len(rows) != len(agentDescriptors) {
+		t.Fatalf("--all rows = %d, want %d supported rows only", len(rows), len(agentDescriptors))
+	}
+	if _, ok := museDesktopRow(rows); ok {
+		t.Error("Muse Desktop listed on a machine with no Muse Desktop signal")
+	}
+	for _, r := range rows {
+		if !r.Supported {
+			t.Errorf("supported matrix row reported unsupported: %+v", r)
+		}
+	}
+}
+
+// A mixed machine reports both kinds of row, distinguished by the supported flag.
+func TestAgentsDistinguishesSupportedFromUnsupportedRows(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	mustMkdir(t, filepath.Join(home, ".claude"))
+	mustMkdir(t, filepath.Join(home, "Library", "Application Support", "com.meta.endo"))
+
+	var sawClaude, sawMuseDesktop bool
+	for _, r := range agentsJSON(t) {
+		switch r.Agent {
+		case "Claude Code":
+			sawClaude = true
+			if !r.Supported {
+				t.Errorf("Claude Code must be supported: %+v", r)
+			}
+		case "Muse Desktop":
+			sawMuseDesktop = true
+			if r.Supported {
+				t.Errorf("Muse Desktop must be unsupported: %+v", r)
+			}
+		}
+	}
+	if !sawClaude || !sawMuseDesktop {
+		t.Fatalf("expected both rows: claude=%v muse-desktop=%v", sawClaude, sawMuseDesktop)
+	}
+}
+
+// Detect-only entries must stay out of the supported descriptor table, whose
+// sync test requires every row to be parser- or hook-backed.
+func TestUnsupportedAgentsAreDisjointFromSupportedDescriptors(t *testing.T) {
+	supported := map[string]bool{}
+	for _, d := range agentDescriptors {
+		supported[d.display] = true
+	}
+	for _, u := range unsupportedAgents {
+		if supported[u.display] {
+			t.Errorf("%q is listed as both supported and unsupported", u.display)
+		}
+		if u.detect == nil || u.atRest == "" || u.hint == "" {
+			t.Errorf("%q has an incomplete unsupported descriptor: %+v", u.display, u)
+		}
+	}
+}
+
+func mustMkdir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The binary plist reader runs on files it does not control, so every
+// single-byte corruption and every truncation of a valid plist must return
+// without panicking.
+func TestBinaryPlistBundleIDSurvivesCorruption(t *testing.T) {
+	good := infoPlist("com.meta.endo")
+	if id, ok := plistBundleID(good); !ok || id != "com.meta.endo" {
+		t.Fatalf("plistBundleID(valid) = %q, %v", id, ok)
+	}
+	for i := range good {
+		for _, v := range []byte{0x00, 0x0F, 0x1F, 0x5F, 0xD0, 0xDF, 0xFF} {
+			mutated := append([]byte{}, good...)
+			mutated[i] = v
+			plistBundleID(mutated)
+		}
+		plistBundleID(good[:i])
+	}
+}

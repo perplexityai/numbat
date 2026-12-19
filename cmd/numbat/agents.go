@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -8,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf16"
 
 	"github.com/perplexityai/numbat/internal/discover"
 	"github.com/perplexityai/numbat/internal/extract"
@@ -399,6 +402,10 @@ var agentDescriptors = []agentDescriptor{
 // renders. It is built from a descriptor plus the read-only on-disk signals.
 type agentRow struct {
 	Agent string `json:"agent"`
+	// Supported is false for a product numbat can recognize on this machine but
+	// cannot parse or hook (see unsupportedAgents); true for every
+	// parser- or hook-backed row.
+	Supported bool `json:"supported"`
 	// Present is true when numbat found any local signal for the agent: its
 	// config directory, a parsed or incomplete at-rest scan, or a wired/unreadable
 	// hook config. The default text/JSON report includes only present rows; --all
@@ -433,7 +440,8 @@ func runAgents(args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: numbat agents [--all] [--format text|json]")
 		fmt.Fprintln(stderr, "\nReport-only: scans this machine's known agent config dirs and at-rest roots.")
-		fmt.Fprintln(stderr, "By default it reports supported agents with local signals; --all prints")
+		fmt.Fprintln(stderr, "By default it reports supported agents with local signals, plus any detected")
+		fmt.Fprintln(stderr, "product numbat cannot monitor (marked unsupported); --all prints")
 		fmt.Fprintln(stderr, "the full parser/live coverage matrix (config, artifacts, live mode, wired,")
 		fmt.Fprintln(stderr, "next step). WIRED means numbat-owned configuration is present.")
 		fmt.Fprintln(stderr, "It does not verify runtime activation.")
@@ -483,11 +491,252 @@ func runAgents(args []string, stdout, stderr io.Writer) int {
 // agent's scan error never aborts the others: detect/at-rest/wired are each
 // resolved independently and a failure degrades that one cell to "—" or "no".
 func buildAgentRows(home string) []agentRow {
-	rows := make([]agentRow, 0, len(agentDescriptors))
+	rows := make([]agentRow, 0, len(agentDescriptors)+len(unsupportedAgents))
 	for _, d := range agentDescriptors {
 		rows = append(rows, d.row(home))
 	}
+	for _, u := range unsupportedAgents {
+		if r, ok := u.row(home); ok {
+			rows = append(rows, r)
+		}
+	}
 	return rows
+}
+
+// unsupportedAgent is a product numbat can recognize on this machine but cannot
+// parse or hook, so it has no model source agent and never emits events. It is
+// kept apart from agentDescriptors on purpose: that table's sync test requires
+// every row to be parser- or hook-backed. These rows exist for inventory only
+// and appear solely when detected, so --all stays the supported-agent matrix.
+type unsupportedAgent struct {
+	display string
+	// detect is a read-only presence check; it never executes anything.
+	detect func(home string) bool
+	// atRest is the ARTIFACTS cell explaining why nothing is parsed.
+	atRest string
+	hint   string
+}
+
+var unsupportedAgents = []unsupportedAgent{
+	{
+		display: "Muse Desktop",
+		detect:  detectMuseDesktop,
+		atRest:  "n/a (unsupported: no local tool trace)",
+		hint:    "unsupported; see docs/agent-coverage.md#evaluated-but-unsupported",
+	},
+}
+
+func (u unsupportedAgent) row(home string) (agentRow, bool) {
+	if !u.detect(home) {
+		return agentRow{}, false
+	}
+	return agentRow{
+		Agent:     u.display,
+		Supported: false,
+		Present:   true,
+		Detected:  true,
+		AtRest:    u.atRest,
+		Hook:      hookModalityForensic,
+		Wired:     "n/a",
+		SetupHint: u.hint,
+	}, true
+}
+
+// museDesktopBundleID is the macOS bundle identifier of the Muse Desktop app.
+// Muse Code (the CLI) is a different product and is detected separately.
+const museDesktopBundleID = "com.meta.endo"
+
+// systemApplicationsDir is where macOS installs apps for all users. It is a
+// variable so tests can keep detection hermetic.
+var systemApplicationsDir = "/Applications"
+
+// detectMuseDesktop reports whether Muse Desktop is installed or has run for
+// this user. The bundle identifier, not the app name, is the signal: a bundle
+// named Muse.app with another identifier is not Muse Desktop, and a renamed
+// bundle (e.g. "Muse 2.app") with the right identifier still counts.
+func detectMuseDesktop(home string) bool {
+	for _, rel := range []string{
+		"Library/Application Support/" + museDesktopBundleID,
+		"Library/Caches/" + museDesktopBundleID,
+	} {
+		if dirPresent(filepath.Join(home, rel)) {
+			return true
+		}
+	}
+	if filePresent(filepath.Join(home, "Library/Preferences", museDesktopBundleID+".plist")) {
+		return true
+	}
+	for _, apps := range []string{systemApplicationsDir, filepath.Join(home, "Applications")} {
+		if anyBundleHasID(apps, museDesktopBundleID) {
+			return true
+		}
+	}
+	return false
+}
+
+// filePresent reports whether path exists and is not a directory (a symlink
+// to a file counts, since os.Stat follows it).
+func filePresent(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// museAppSubdirDepth bounds how many levels of subfolder anyBundleHasID looks
+// through below an Applications directory: the bundle itself, or one level
+// of subfolder, since some installers group it under a vendor- or
+// suite-named directory.
+const museAppSubdirDepth = 1
+
+// anyBundleHasID reports whether any .app bundle under dir, or nested one
+// subfolder level deeper, names the given bundle identifier. The bundle's
+// file name is never the signal, so a renamed app is still found.
+func anyBundleHasID(dir, id string) bool {
+	return bundleSearch(dir, id, museAppSubdirDepth)
+}
+
+func bundleSearch(dir, id string, remainingSubdirDepth int) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".app") {
+			if bundleHasID(filepath.Join(path, "Contents", "Info.plist"), id) {
+				return true
+			}
+			continue
+		}
+		if remainingSubdirDepth > 0 && bundleSearch(path, id, remainingSubdirDepth-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// bundleHasID reports whether an Info.plist's CFBundleIdentifier is exactly
+// id. The identifier is read from that key, so the same string under another
+// key (an access group, a URL name) or inside a longer identifier such as
+// "com.meta.endo.helper" does not count. Both plist forms are handled without
+// a dependency: a small reader for the XML form and for the top-level dict of
+// a binary plist. The read is bounded, and malformed input is not a match.
+func bundleHasID(plistPath, id string) bool {
+	f, err := os.Open(plistPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return false
+	}
+	got, ok := plistBundleID(data)
+	return ok && got == id
+}
+
+var xmlBundleIDPattern = regexp.MustCompile(`<key>\s*CFBundleIdentifier\s*</key>\s*<string>([^<]*)</string>`)
+
+// plistBundleID returns the CFBundleIdentifier of an XML or binary plist.
+func plistBundleID(data []byte) (string, bool) {
+	if bytes.HasPrefix(data, []byte("bplist00")) {
+		return binaryPlistBundleID(data)
+	}
+	if m := xmlBundleIDPattern.FindSubmatch(data); m != nil {
+		return string(m[1]), true
+	}
+	return "", false
+}
+
+// binaryPlistBundleID reads CFBundleIdentifier from the top-level dictionary of
+// a bplist00 file: the 32-byte trailer locates the offset table, and each
+// object is a marker byte (type in the high nibble, size in the low) followed
+// by its payload. Only the object types this lookup needs are decoded (ASCII and
+// UTF-16 strings, dictionaries); every offset is bounds-checked.
+func binaryPlistBundleID(data []byte) (string, bool) {
+	const trailerLen = 32
+	if len(data) < 8+trailerLen {
+		return "", false
+	}
+	t := data[len(data)-trailerLen:]
+	offSize, refSize := int(t[6]), int(t[7])
+	numObjects, top, offTable := beUint(t[8:16]), beUint(t[16:24]), beUint(t[24:32])
+	size := uint64(len(data))
+	if offSize < 1 || offSize > 8 || refSize < 1 || refSize > 8 || numObjects == 0 || top >= numObjects ||
+		offTable > size || numObjects > (size-offTable)/uint64(offSize) {
+		return "", false
+	}
+	// object returns the type nibble, the element count and the payload offset
+	// of object index i.
+	object := func(i uint64) (kind byte, n, payload uint64, ok bool) {
+		if i >= numObjects {
+			return 0, 0, 0, false
+		}
+		at := offTable + i*uint64(offSize)
+		off := beUint(data[at : at+uint64(offSize)])
+		if off >= size {
+			return 0, 0, 0, false
+		}
+		marker := data[off]
+		kind, n, payload = marker>>4, uint64(marker&0x0F), off+1
+		if n == 0x0F && (kind == 0x5 || kind == 0x6 || kind == 0xD) {
+			// The count is an integer object: 0x1N followed by 1<<N bytes.
+			if payload >= size || data[payload]>>4 != 0x1 {
+				return 0, 0, 0, false
+			}
+			width := uint64(1) << (data[payload] & 0x0F)
+			if width > 8 || payload+1+width > size {
+				return 0, 0, 0, false
+			}
+			n, payload = beUint(data[payload+1:payload+1+width]), payload+1+width
+		}
+		return kind, n, payload, true
+	}
+	str := func(i uint64) (string, bool) {
+		kind, n, payload, ok := object(i)
+		if !ok {
+			return "", false
+		}
+		switch kind {
+		case 0x5:
+			if n > size-payload {
+				return "", false
+			}
+			return string(data[payload : payload+n]), true
+		case 0x6:
+			if n > (size-payload)/2 {
+				return "", false
+			}
+			units := make([]uint16, n)
+			for k := range units {
+				units[k] = uint16(data[payload+2*uint64(k)])<<8 | uint16(data[payload+2*uint64(k)+1])
+			}
+			return string(utf16.Decode(units)), true
+		}
+		return "", false
+	}
+	kind, n, payload, ok := object(top)
+	if !ok || kind != 0xD || n > (size-payload)/(2*uint64(refSize)) {
+		return "", false
+	}
+	ref := func(k uint64) uint64 { return beUint(data[payload+k*uint64(refSize) : payload+(k+1)*uint64(refSize)]) }
+	for k := uint64(0); k < n; k++ {
+		if key, ok := str(ref(k)); ok && key == "CFBundleIdentifier" {
+			return str(ref(n + k))
+		}
+	}
+	return "", false
+}
+
+// beUint decodes a big-endian unsigned integer of up to 8 bytes.
+func beUint(b []byte) uint64 {
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v
 }
 
 // row computes the report row for one descriptor from read-only on-disk signals.
@@ -498,6 +747,7 @@ func (d agentDescriptor) row(home string) agentRow {
 	wired := d.wiredColumn(home)
 	return agentRow{
 		Agent:                d.display,
+		Supported:            true,
 		Present:              detected || found || incomplete || wired == "yes" || strings.HasPrefix(wired, "error"),
 		Detected:             detected,
 		AtRest:               atRest,
