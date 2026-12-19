@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf16"
 
 	"github.com/perplexityai/numbat/internal/discover"
 	"github.com/perplexityai/numbat/internal/extract"
@@ -615,14 +617,12 @@ func bundleSearch(dir, id string, remainingSubdirDepth int) bool {
 	return false
 }
 
-// bundleHasID reports whether an Info.plist holds the bundle identifier as a
-// complete string value, not merely as a substring: "com.meta.endo.helper" (a
-// helper process) or "V9WTTPBFK9.com.meta.endo" (a team-prefixed access group)
-// do not count. Both plist forms are matched without a parser: an XML plist
-// by its <string> element, a binary plist by its length-prefixed ASCII string
-// marker. The marker, not the next byte, bounds a binary string, because
-// binary plists pack objects back to back with no separator. The read is
-// bounded.
+// bundleHasID reports whether an Info.plist's CFBundleIdentifier is exactly
+// id. The identifier is read from that key, so the same string under another
+// key (an access group, a URL name) or inside a longer identifier such as
+// "com.meta.endo.helper" does not count. Both plist forms are handled without
+// a dependency: a small reader for the XML form and for the top-level dict of
+// a binary plist. The read is bounded, and malformed input is not a match.
 func bundleHasID(plistPath, id string) bool {
 	f, err := os.Open(plistPath)
 	if err != nil {
@@ -630,27 +630,113 @@ func bundleHasID(plistPath, id string) bool {
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	return err == nil && containsPlistString(data, id)
-}
-
-// containsPlistString reports whether data holds id as one whole plist string
-// value, in XML or binary form.
-func containsPlistString(data []byte, id string) bool {
-	if bytes.Contains(data, []byte("<string>"+id+"</string>")) {
-		return true
-	}
-	// Binary plist: an ASCII string is 0x5N followed by N bytes for N < 15, or
-	// 0x5F followed by an integer object (0x10 + one byte) for the length.
-	var marker []byte
-	switch n := len(id); {
-	case n < 15:
-		marker = []byte{0x50 | byte(n)}
-	case n < 256:
-		marker = []byte{0x5F, 0x10, byte(n)}
-	default:
+	if err != nil {
 		return false
 	}
-	return bytes.Contains(data, append(marker, id...))
+	got, ok := plistBundleID(data)
+	return ok && got == id
+}
+
+var xmlBundleIDPattern = regexp.MustCompile(`<key>\s*CFBundleIdentifier\s*</key>\s*<string>([^<]*)</string>`)
+
+// plistBundleID returns the CFBundleIdentifier of an XML or binary plist.
+func plistBundleID(data []byte) (string, bool) {
+	if bytes.HasPrefix(data, []byte("bplist00")) {
+		return binaryPlistBundleID(data)
+	}
+	if m := xmlBundleIDPattern.FindSubmatch(data); m != nil {
+		return string(m[1]), true
+	}
+	return "", false
+}
+
+// binaryPlistBundleID reads CFBundleIdentifier from the top-level dictionary of
+// a bplist00 file: the 32-byte trailer locates the offset table, and each
+// object is a marker byte (type in the high nibble, size in the low) followed
+// by its payload. Only the object types this lookup needs are decoded (ASCII and
+// UTF-16 strings, dictionaries); every offset is bounds-checked.
+func binaryPlistBundleID(data []byte) (string, bool) {
+	const trailerLen = 32
+	if len(data) < 8+trailerLen {
+		return "", false
+	}
+	t := data[len(data)-trailerLen:]
+	offSize, refSize := int(t[6]), int(t[7])
+	numObjects, top, offTable := beUint(t[8:16]), beUint(t[16:24]), beUint(t[24:32])
+	size := uint64(len(data))
+	if offSize < 1 || offSize > 8 || refSize < 1 || refSize > 8 || numObjects == 0 || top >= numObjects ||
+		offTable > size || numObjects > (size-offTable)/uint64(offSize) {
+		return "", false
+	}
+	// object returns the type nibble, the element count and the payload offset
+	// of object index i.
+	object := func(i uint64) (kind byte, n, payload uint64, ok bool) {
+		if i >= numObjects {
+			return 0, 0, 0, false
+		}
+		at := offTable + i*uint64(offSize)
+		off := beUint(data[at : at+uint64(offSize)])
+		if off >= size {
+			return 0, 0, 0, false
+		}
+		marker := data[off]
+		kind, n, payload = marker>>4, uint64(marker&0x0F), off+1
+		if n == 0x0F && (kind == 0x5 || kind == 0x6 || kind == 0xD) {
+			// The count is an integer object: 0x1N followed by 1<<N bytes.
+			if payload >= size || data[payload]>>4 != 0x1 {
+				return 0, 0, 0, false
+			}
+			width := uint64(1) << (data[payload] & 0x0F)
+			if width > 8 || payload+1+width > size {
+				return 0, 0, 0, false
+			}
+			n, payload = beUint(data[payload+1:payload+1+width]), payload+1+width
+		}
+		return kind, n, payload, true
+	}
+	str := func(i uint64) (string, bool) {
+		kind, n, payload, ok := object(i)
+		if !ok {
+			return "", false
+		}
+		switch kind {
+		case 0x5:
+			if n > size-payload {
+				return "", false
+			}
+			return string(data[payload : payload+n]), true
+		case 0x6:
+			if n > (size-payload)/2 {
+				return "", false
+			}
+			units := make([]uint16, n)
+			for k := range units {
+				units[k] = uint16(data[payload+2*uint64(k)])<<8 | uint16(data[payload+2*uint64(k)+1])
+			}
+			return string(utf16.Decode(units)), true
+		}
+		return "", false
+	}
+	kind, n, payload, ok := object(top)
+	if !ok || kind != 0xD || n > (size-payload)/(2*uint64(refSize)) {
+		return "", false
+	}
+	ref := func(k uint64) uint64 { return beUint(data[payload+k*uint64(refSize) : payload+(k+1)*uint64(refSize)]) }
+	for k := uint64(0); k < n; k++ {
+		if key, ok := str(ref(k)); ok && key == "CFBundleIdentifier" {
+			return str(ref(n + k))
+		}
+	}
+	return "", false
+}
+
+// beUint decodes a big-endian unsigned integer of up to 8 bytes.
+func beUint(b []byte) uint64 {
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v
 }
 
 // row computes the report row for one descriptor from read-only on-disk signals.

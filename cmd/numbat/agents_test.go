@@ -927,25 +927,54 @@ func writeMuseBundleAt(t *testing.T, appPath, bundleID string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), binaryPlistWithString(bundleID), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), infoPlist(bundleID), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// binaryPlistWithString returns the bytes of a minimal binary plist object
-// stream holding id as a length-prefixed ASCII string, followed immediately by
-// another short string. Real binary plists pack objects back to back, so the
-// byte after a value is the next object's marker, a letter for short strings
-// ("R" for a 2-byte string); a matcher that requires a non-identifier byte
-// after the value misses every real Info.plist.
-func binaryPlistWithString(id string) []byte {
-	marker := []byte{0x50 | byte(len(id))}
-	if len(id) >= 15 {
-		marker = []byte{0x5F, 0x10, byte(len(id))}
+// binaryPlist encodes a top-level dictionary of ASCII string pairs as a
+// bplist00 file the way macOS writes one: objects packed back to back, a
+// trailing offset table, and the 32-byte trailer. Real Info.plist files have
+// this shape, so a matcher that works on neighbouring bytes instead of the
+// object structure misses them.
+func binaryPlist(pairs ...[2]string) []byte {
+	asciiString := func(v string) []byte {
+		if len(v) < 15 {
+			return append([]byte{0x50 | byte(len(v))}, v...)
+		}
+		return append([]byte{0x5F, 0x10, byte(len(v))}, v...)
 	}
-	body := append([]byte("bplist00"), marker...)
-	body = append(body, id...)
-	return append(body, 'R', 'e', 'n')
+	n := len(pairs)
+	out := []byte("bplist00")
+	offsets := []int{len(out)}
+	out = append(out, 0xD0|byte(n))
+	for i := 0; i < n; i++ { // key refs, then value refs; object 0 is the dict
+		out = append(out, byte(1+i))
+	}
+	for i := 0; i < n; i++ {
+		out = append(out, byte(1+n+i))
+	}
+	for _, p := range pairs {
+		offsets = append(offsets, len(out))
+		out = append(out, asciiString(p[0])...)
+	}
+	for _, p := range pairs {
+		offsets = append(offsets, len(out))
+		out = append(out, asciiString(p[1])...)
+	}
+	tableAt := len(out)
+	for _, off := range offsets {
+		out = append(out, byte(off))
+	}
+	trailer := make([]byte, 32)
+	trailer[6], trailer[7] = 1, 1
+	trailer[15] = byte(len(offsets))
+	trailer[31] = byte(tableAt)
+	return append(out, trailer...)
+}
+
+func infoPlist(id string) []byte {
+	return binaryPlist([2]string{"CFBundleName", "Muse"}, [2]string{"CFBundleIdentifier", id}, [2]string{"CFBundleExecutable", "Muse"})
 }
 
 // Muse Desktop's own Info.plist is a binary plist in which the bundle
@@ -953,9 +982,9 @@ func binaryPlistWithString(id string) []byte {
 // be detected from that real layout, and from an XML plist.
 func TestAgentsDetectsMuseDesktopFromRealPlistLayouts(t *testing.T) {
 	cases := map[string][]byte{
-		"binary, next object follows":   binaryPlistWithString("com.meta.endo"),
-		"binary, marker then id then T": append(append([]byte("bplist00\x5d"), "com.meta.endo"...), 'T', 'A', 'P', 'P', 'L'),
-		"xml":                           []byte("<?xml version=\"1.0\"?><plist><dict><key>CFBundleIdentifier</key><string>com.meta.endo</string></dict></plist>"),
+		"binary": infoPlist("com.meta.endo"),
+		"xml": []byte("<?xml version=\"1.0\"?><plist><dict><key>CFBundleName</key><string>Muse</string>" +
+			"<key>CFBundleIdentifier</key>\n\t<string>com.meta.endo</string></dict></plist>"),
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -970,6 +999,38 @@ func TestAgentsDetectsMuseDesktopFromRealPlistLayouts(t *testing.T) {
 			}
 			if _, ok := museDesktopRow(agentsJSON(t)); !ok {
 				t.Error("agents did not list Muse Desktop for an installed bundle")
+			}
+		})
+	}
+}
+
+// The identifier must be the bundle's own CFBundleIdentifier. The same string
+// under another key is something else (an access group, a URL name, a helper's
+// parent), and truncated or corrupt plists are not matches.
+func TestAgentsRequiresMuseDesktopIDUnderCFBundleIdentifier(t *testing.T) {
+	good := infoPlist("com.meta.endo")
+	cases := map[string][]byte{
+		"binary, other key": binaryPlist([2]string{"CFBundleURLName", "com.meta.endo"}, [2]string{"CFBundleIdentifier", "com.example.other"}),
+		"xml, other key": []byte("<plist><dict><key>CFBundleURLName</key><string>com.meta.endo</string>" +
+			"<key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>"),
+		"binary, truncated":   good[:len(good)-10],
+		"binary, header only": []byte("bplist00"),
+		"binary, bad trailer": append(append([]byte{}, good[:len(good)-32]...), make([]byte, 32)...),
+		"binary, no dict ref": binaryPlist(),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			dir := filepath.Join(systemApplicationsDir, "Muse.app", "Contents")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "Info.plist"), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := museDesktopRow(agentsJSON(t)); ok {
+				t.Error("agents listed Muse Desktop although the bundle's CFBundleIdentifier is not com.meta.endo")
 			}
 		})
 	}
@@ -1201,5 +1262,23 @@ func mustMkdir(t *testing.T, path string) {
 	t.Helper()
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The binary plist reader runs on files it does not control, so every
+// single-byte corruption and every truncation of a valid plist must return
+// without panicking.
+func TestBinaryPlistBundleIDSurvivesCorruption(t *testing.T) {
+	good := infoPlist("com.meta.endo")
+	if id, ok := plistBundleID(good); !ok || id != "com.meta.endo" {
+		t.Fatalf("plistBundleID(valid) = %q, %v", id, ok)
+	}
+	for i := range good {
+		for _, v := range []byte{0x00, 0x0F, 0x1F, 0x5F, 0xD0, 0xDF, 0xFF} {
+			mutated := append([]byte{}, good...)
+			mutated[i] = v
+			plistBundleID(mutated)
+		}
+		plistBundleID(good[:i])
 	}
 }
