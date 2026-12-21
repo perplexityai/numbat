@@ -24,11 +24,11 @@ quota-suppressed sequence enforcement matches, and coverage regressions.
   per-side evaluator and tracker state. Do not introduce a parallel policy
   engine, a new module, dependencies, cgo, backend, cloud component, or
   mandatory AI.
-- Report catalog differences (including a source-definition fingerprint for
-  expression/sequence edits), per-event match/finding/enforcement/attribute
-  changes under stable identity, and coverage uncertainty (shell-parse
-  degradation, tracker activation, malformed input, evaluator failures,
-  sequence state, quotas, partial streams).
+- Report catalog differences (including a structural definition fingerprint
+  for expression/sequence edits, not a semantic-equivalence proof), per-event
+  match/finding/enforcement/attribute changes under stable identity, and
+  coverage uncertainty (shell-parse degradation, tracker activation, malformed
+  input, evaluator failures, sequence state, quotas, partial streams).
 - Emit deterministic operator text and a versioned machine-readable NDJSON
   stream (`rules-compare-result.v1`) without changing `rules-test-result.v1`.
 - Offer minimal, explicit opt-in CI gates with distinct exit codes.

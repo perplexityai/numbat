@@ -170,7 +170,7 @@ func TestCompareEmptyInput(t *testing.T) {
 	base := mustEngine(t, ruleExpr("test.base", "echo base"))
 	cand := mustEngine(t, ruleExpr("test.base", "echo base"), ruleExpr("test.added", "echo added"))
 	summary, sink := runCompare(t, "", base, cand, GateNewFinding)
-	if summary.Status != StatusCompleted || summary.EventsCompared != 0 {
+	if summary.Status != StatusCompleted || summary.EventsCompared != 0 || summary.Evaluation != EvaluationComplete {
 		t.Fatalf("summary = %+v", summary)
 	}
 	if summary.GateOutcome != GateOutcomePassed {
@@ -324,7 +324,7 @@ func TestCompareEnforcementEligibilityTransitions(t *testing.T) {
 	if summary.EnforcementRemoved != 1 || summary.GateOutcome != GateOutcomePassed {
 		t.Fatalf("loss summary = %+v", summary)
 	}
-	if !hasChange(sink.events[0].Changes[0].Changes, ChangeEnforcementLost) || len(sink.events[0].Changes[0].Changes) != 1 {
+	if !hasChange(sink.events[0].Changes[0].Changes, ChangeEnforcementRemoved) || len(sink.events[0].Changes[0].Changes) != 1 {
 		t.Fatalf("loss changes = %+v", sink.events[0].Changes[0].Changes)
 	}
 }

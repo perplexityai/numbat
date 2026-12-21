@@ -1024,8 +1024,9 @@ Text output streams a catalog header, each catalog change, each changed event,
 and a terminal summary including `evaluation` and any coverage warning. `--json`
 emits `catalog_change` records sorted by rule id, changed/coverage/error
 `event_result` records in fixture order, and exactly one terminal `summary`.
-Catalog entries include a structural `definition_fingerprint` for definition
-edits without source exposure. Offline `enforcement_eligible` means the
+Catalog entries include a structural `definition_fingerprint` (SHA-256) that
+reports definition edits; it is not a semantic-equivalence proof or a
+confidentiality mechanism for secrets embedded in rule source. Offline `enforcement_eligible` means the
 evaluator proved an enforce-eligible match under the rule's gates; it never
 asserts that a host blocked anything. A malformed or non-event input line,
 oversized or truncated stream, or evaluator/sequence failure stops the

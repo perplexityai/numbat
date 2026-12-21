@@ -65,14 +65,14 @@ const (
 
 // Match/finding change kinds attached to a Change.
 const (
-	ChangeMatchAdded       = "match_added"
-	ChangeMatchRemoved     = "match_removed"
-	ChangeFindingAdded     = "finding_added"
-	ChangeFindingRemoved   = "finding_removed"
-	ChangeEnforcementAdded = "enforcement_added"
-	ChangeEnforcementLost  = "enforcement_removed"
-	ChangeRuleVersion      = "rule_version_changed"
-	ChangeSeverity         = "severity_changed"
+	ChangeMatchAdded         = "match_added"
+	ChangeMatchRemoved       = "match_removed"
+	ChangeFindingAdded       = "finding_added"
+	ChangeFindingRemoved     = "finding_removed"
+	ChangeEnforcementAdded   = "enforcement_added"
+	ChangeEnforcementRemoved = "enforcement_removed"
+	ChangeRuleVersion        = "rule_version_changed"
+	ChangeSeverity           = "severity_changed"
 )
 
 // Catalog change kinds attached to a CatalogChange.

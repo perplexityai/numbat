@@ -35,7 +35,21 @@ jobs:
           code=$?
           cat policy-impact.ndjson
           case "$code" in
-            0) exit 0 ;;
+            0)
+              python3 -c '
+import json, sys
+lines = [ln for ln in open("policy-impact.ndjson", encoding="utf-8") if ln.strip()]
+if not lines:
+    sys.exit("empty policy-impact.ndjson")
+summary = json.loads(lines[-1])
+if summary.get("record_type") != "summary" or summary.get("status") != "completed":
+    sys.exit(f"incomplete summary: {summary}")
+if summary.get("events_compared", 0) <= 0:
+    sys.exit("no events compared (vacuous completion rejected)")
+if summary.get("evaluation") != "complete":
+    sys.exit(f"evaluation is {summary.get(\"evaluation\")!r}, expected \"complete\"")
+'
+              ;;
             1) echo "policy impact gate failed" >&2; exit 1 ;;
             3) echo "policy impact comparison was indeterminate (partial input or evaluator failure)" >&2; exit 3 ;;
             *) echo "policy impact command error (exit $code)" >&2; exit "$code" ;;

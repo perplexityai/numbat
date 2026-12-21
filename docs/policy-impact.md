@@ -74,10 +74,10 @@ Each catalog entry carries `definition_fingerprint`, a deterministic SHA-256
 digest of the effective detection definition that is not already catalog
 metadata: the expression or ordered sequence steps plus resolved window and
 finding cap, tags, and deny message. It detects source edits, including
-formatting-only edits, without exposing rule source and without running a
-second compiler. It is not a confidentiality mechanism for secret material
-embedded in a rule expression or message. It ignores title and description and is **not** a proof of
-semantic equivalence. Fingerprint changes are reported as catalog changes and
+formatting-only edits, as a structural digest without running a second
+compiler. It is not a confidentiality mechanism for secret material embedded
+in a rule expression or message. It ignores title and description and is
+**not** a proof of semantic equivalence. Fingerprint changes are reported as catalog changes and
 also appear as event-level match changes when they affect the fixture.
 
 Catalog differences are reported but do **not** trigger gates by themselves.
@@ -164,7 +164,10 @@ and effective catalogs; they do not assert anything about unseen traffic.
 Text output prints `evaluation=...` and a `coverage_note` whenever evaluation
 is not complete. Consumers that require reliable shell analysis should require
 `summary.evaluation == "complete"` in addition to a passing gate outcome; a
-passing `coverage-degraded` gate only means coverage did not regress.
+passing `coverage-degraded` gate only means coverage did not regress. An empty
+fixture has no compared events, so it completes with `evaluation: "complete"`
+and a passing or not-requested gate outcome; CI that must not pass on an empty
+corpus should also require `summary.events_compared > 0`.
 
 The run is conservative about incomplete evidence. A malformed JSON line,
 event-validation failure, non-event record, non-empty record_type rejection,

@@ -260,7 +260,8 @@ addition to any observed effect on `event_result` records and summary deltas.
 - `evaluation` (string enum, required): evaluation reliability relative to the
   supplied fixture and effective catalogs, independent of gate outcomes:
   - `complete`: every compared event had shell-parse coverage `ok` on both
-    sides.
+    sides (vacuously true when `events_compared` is 0; an empty fixture can
+    pass, so require `events_compared > 0` if that must not happen).
   - `degraded`: no side had `unusable`, and at least one side had `degraded`
     shell-parse coverage on at least one event. Shell-dependent matches may be
     incomplete even if gates pass.

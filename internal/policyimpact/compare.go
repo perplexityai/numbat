@@ -611,7 +611,7 @@ func diffMatches(baseline, candidate map[matchKey]*matchState, summary *Summary,
 				summary.FindingsRemoved++
 			}
 			if b.enforcement {
-				kinds = append(kinds, ChangeEnforcementLost)
+				kinds = append(kinds, ChangeEnforcementRemoved)
 				summary.EnforcementRemoved++
 			}
 		case b != nil && c != nil:
@@ -628,7 +628,7 @@ func diffMatches(baseline, candidate map[matchKey]*matchState, summary *Summary,
 				summary.EnforcementAdded++
 			}
 			if b.enforcement && !c.enforcement {
-				kinds = append(kinds, ChangeEnforcementLost)
+				kinds = append(kinds, ChangeEnforcementRemoved)
 				summary.EnforcementRemoved++
 			}
 			if b.version != c.version {
