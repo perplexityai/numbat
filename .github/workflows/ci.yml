@@ -127,6 +127,9 @@ jobs:
       - name: fuzz record output limit
         run: go test -run='^$' -fuzz='^FuzzRecordLimit$' -fuzztime=30s ./internal/output/
 
+      - name: fuzz policy impact comparison
+        run: go test -run='^$' -fuzz='^FuzzCompareInput$' -fuzztime=30s ./internal/policyimpact/
+
   coverage:
     name: coverage (informational)
     runs-on: ubuntu-latest

@@ -1,0 +1,8 @@
+# Regressed candidate: the rule is narrowed so the .env read on line 1 is no
+# longer detected. This triggers the removed-finding gate.
+id: example.dotenv_read
+version: "1.1"
+title: Environment file read
+description: Narrowed by mistake to production-only environment files.
+severity: medium
+expr: 'event.event_type == "file.read" && event.file_path.endsWith(".env.production")'

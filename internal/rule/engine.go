@@ -1,10 +1,13 @@
 package rule
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -708,6 +711,91 @@ func (e *Engine) RuleIDs() []string {
 		ids[i] = c.rule.ID
 	}
 	return ids
+}
+
+// Compiled rule evaluation modes reported by Catalog.
+const (
+	RuleModeEngine   = "engine"
+	RuleModeSequence = "sequence"
+)
+
+// CatalogRule is a read-only snapshot of one compiled rule's identity and
+// policy attributes. It carries no CEL source and cannot mutate the engine.
+// DefinitionFingerprint is a deterministic structural digest of the effective
+// definition (expressions or ordered sequence steps and effective window/cap,
+// tags, deny message). It detects definition edits without exposing source; it
+// is not proof of semantic equivalence and cosmetic title/description edits do
+// not change it.
+type CatalogRule struct {
+	ID                    string
+	Version               string
+	Severity              string
+	EnforceEligible       bool
+	Mode                  string
+	DefinitionFingerprint string
+}
+
+// definitionFingerprint hashes the effective detection definition and
+// enforcement-response fields that are not already compared as catalog
+// metadata. Length-prefixed fields keep the encoding unambiguous.
+func (c compiledRule) definitionFingerprint() string {
+	var b strings.Builder
+	writeFingerprintField := func(label, value string) {
+		b.WriteString(label)
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(len(value)))
+		b.WriteByte(':')
+		b.WriteString(value)
+	}
+	writeFingerprintField("numbat:rule-definition:v1", "")
+	if c.seq == nil {
+		writeFingerprintField("shape", RuleModeEngine)
+		writeFingerprintField("expr", c.rule.Expr)
+	} else {
+		writeFingerprintField("shape", RuleModeSequence)
+		writeFingerprintField("within", c.seq.within.String())
+		writeFingerprintField("within_events", strconv.Itoa(c.seq.withinEvents))
+		writeFingerprintField("max_matches", strconv.Itoa(c.seq.maxMatches))
+		stepCount := 0
+		if c.rule.Sequence != nil {
+			stepCount = len(c.rule.Sequence.Steps)
+		}
+		writeFingerprintField("steps", strconv.Itoa(stepCount))
+		if c.rule.Sequence != nil {
+			for _, step := range c.rule.Sequence.Steps {
+				writeFingerprintField("step", step.Expr)
+			}
+		}
+	}
+	writeFingerprintField("tags", strconv.Itoa(len(c.rule.Tags)))
+	for _, tag := range c.rule.Tags {
+		writeFingerprintField("tag", tag)
+	}
+	writeFingerprintField("deny_message", c.rule.DenyMessage)
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// Catalog returns a snapshot of every enabled compiled rule in load order for
+// read-only inspection (for example, comparing two effective policies). It is
+// additive to the evaluator surface and does not change evaluation semantics.
+func (e *Engine) Catalog() []CatalogRule {
+	out := make([]CatalogRule, len(e.rules))
+	for i, c := range e.rules {
+		mode := RuleModeEngine
+		if c.seq != nil {
+			mode = RuleModeSequence
+		}
+		out[i] = CatalogRule{
+			ID:                    c.rule.ID,
+			Version:               c.rule.Version,
+			Severity:              c.rule.Severity,
+			EnforceEligible:       c.rule.IsEnforceEligible(),
+			Mode:                  mode,
+			DefinitionFingerprint: c.definitionFingerprint(),
+		}
+	}
+	return out
 }
 
 // EvalError names an individual rule whose CEL program failed at runtime for

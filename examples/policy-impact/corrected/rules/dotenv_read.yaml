@@ -1,0 +1,7 @@
+# Corrected policy: version bumped for traceability; same match semantics.
+id: example.dotenv_read
+version: "1.1"
+title: Environment file read
+description: A command or tool read a .env file (policy review revision).
+severity: medium
+expr: 'event.event_type == "file.read" && event.file_path.endsWith(".env")'

@@ -19,6 +19,7 @@
 //	numbat rules check                       validate and compile rules; run companion tests
 //	numbat rules list                        list effective compiled rule ids
 //	numbat rules test --fixture FILE         evaluate rules against fixture events
+//	numbat rules compare --fixture FILE      compare baseline and candidate policies over fixture events
 //	numbat case build|verify                 bundle findings, enforcement decisions, and cited events
 //	numbat version                           print version and schema version
 //
@@ -150,7 +151,7 @@ func runHelp(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return helpUnexpectedArg(args, stderr)
 		}
 		switch args[1] {
-		case "check", "list", "test":
+		case "check", "list", "test", "compare":
 			return runRules([]string{args[1], "--help"}, stdout, stdout)
 		default:
 			return unknownHelpTopic(args, stderr)
@@ -212,12 +213,14 @@ usage:
   numbat rules check                       validate and compile rules; run companion tests
   numbat rules list                        list effective compiled rule ids
   numbat rules test --fixture FILE         evaluate rules against fixture events (NDJSON)
+  numbat rules compare --fixture FILE      compare baseline and candidate policies over fixture events
   numbat case build <case-id> --from FILE  bundle findings, enforcement decisions, and cited events
   numbat case verify DIR                   check a bundle against its manifest digests
   numbat version                           print version and schema version
 
 Use --rules-dir DIR (repeatable) with scan, collect, hook EVENT, hook install,
 or rules check/list/test to add operator rules or replace embedded rules by id.
+rules compare uses --baseline-rules-dir and --candidate-rules-dir instead.
 Add --no-builtin-rules to omit the built-ins.
 Run "numbat help <command> [subcommand]" for detailed flags.`)
 }

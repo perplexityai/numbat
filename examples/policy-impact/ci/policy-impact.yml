@@ -1,0 +1,72 @@
+name: policy-impact
+
+on:
+  pull_request:
+    paths:
+      - "rules/**"
+      - "my-rules/**"
+      - "testdata/**"
+
+jobs:
+  policy-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out baseline policy from PR base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline-checkout
+          sparse-checkout: my-rules
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+      - name: Build numbat
+        run: go build -buildvcs=false -o ./numbat ./cmd/numbat
+      - name: Compare candidate policy against main
+        run: |
+          set +e
+          ./numbat rules compare \
+            --fixture testdata/policy-impact/events.ndjson \
+            --baseline-no-builtin-rules --baseline-rules-dir baseline-checkout/my-rules \
+            --candidate-no-builtin-rules --candidate-rules-dir my-rules \
+            --fail-on new-finding \
+            --fail-on removed-finding \
+            --fail-on enforcement-expansion \
+            --fail-on severity-increase \
+            --fail-on coverage-degraded \
+            --json > policy-impact.ndjson
+          code=$?
+          cat policy-impact.ndjson
+          case "$code" in
+            0)
+              python3 - <<'EOF'
+          import json, sys
+
+          try:
+              with open("policy-impact.ndjson", encoding="utf-8") as f:
+                  lines = [ln for ln in f if ln.strip()]
+          except OSError as exc:
+              sys.exit(f"failed to read policy-impact.ndjson: {exc}")
+          if not lines:
+              sys.exit("empty policy-impact.ndjson")
+          try:
+              summary = json.loads(lines[-1])
+          except json.JSONDecodeError as exc:
+              sys.exit(f"malformed summary JSON: {exc}")
+          if not isinstance(summary, dict) or summary.get("type") != "summary" or summary.get("status") != "completed":
+              sys.exit(f"incomplete summary: {summary}")
+          if summary.get("events_compared", 0) <= 0:
+              sys.exit("no events compared (vacuous completion rejected)")
+          eval_state = summary.get("evaluation")
+          if eval_state != "complete":
+              sys.exit(f"evaluation is {eval_state!r}, expected 'complete'")
+          EOF
+              ;;
+            1) echo "policy impact gate failed" >&2; exit 1 ;;
+            3) echo "policy impact comparison was indeterminate (partial input or evaluator failure)" >&2; exit 3 ;;
+            *) echo "policy impact command error (exit $code)" >&2; exit "$code" ;;
+          esac

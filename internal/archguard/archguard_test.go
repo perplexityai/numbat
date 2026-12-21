@@ -29,7 +29,7 @@ const internalPrefix = modulePath + "/internal/"
 // Plane membership. Names are the package's path under internal/ (e.g. "model"
 // or a nested package such as "rule/foo").
 var (
-	corePkgs       = []string{"applypatch", "model", "redact", "rule", "sequence", "finding", "pipeline", "output", "winfile"}
+	corePkgs       = []string{"applypatch", "model", "redact", "rule", "sequence", "finding", "pipeline", "output", "policyimpact", "winfile"}
 	forensicsPkgs  = []string{"extract", "discover", "casebundle"}
 	monitoringPkgs = []string{"hook", "otel", "state"}
 )
@@ -208,7 +208,7 @@ func classifyCmdFile(name string) (forbidden []string, ok bool) {
 		name == "ship.go" || strings.HasPrefix(name, "ship_"):
 		return forbidForensics, true
 	case name == "content.go" || name == "main.go" || name == "rules.go" || name == "rules_companion.go" ||
-		name == "rules_json.go" || name == "run_id.go" || name == "sink.go" || name == "version.go":
+		name == "rules_json.go" || name == "rules_compare.go" || name == "run_id.go" || name == "sink.go" || name == "version.go":
 		return nil, true
 	case name == "agents.go":
 		return nil, true

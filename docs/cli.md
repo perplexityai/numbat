@@ -22,6 +22,7 @@ numbat hook status [--agent NAME|all]    inspect numbat-owned integration config
 numbat rules check                       validate and compile rules; run companion tests
 numbat rules list                        list effective compiled rule ids
 numbat rules test --fixture FILE         evaluate rules against NDJSON events
+numbat rules compare --fixture FILE      compare baseline and candidate policies over NDJSON events
 numbat case build <case-id> --from FILE  bundle findings, enforcement decisions, and cited events
 numbat case verify DIR                   check a bundle against its manifest digests
 numbat version                           print version and schema version
@@ -934,7 +935,13 @@ id from the compiled list. `rules test` evaluates the compiled rules
 against an ad hoc fixture of valid normalized NDJSON events (one event per line)
 and prints each match as `rule_id<TAB>event_id`. Malformed JSON, event-contract
 violations, and rule-evaluation errors report the fixture line number. `check`,
-`list`, and `test` accept the shared rule-loading flags.
+`list`, and `test` accept the shared rule-loading flags. `rules compare`
+evaluates a baseline and candidate policy (each loaded with its own
+`--baseline-*` / `--candidate-*` rule flags) over one explicit fixture of
+normalized event records and reports catalog changes, stable-identity
+match/finding/enforcement/attribute changes, coverage uncertainty, and opt-in
+regression gates. It never scans artifacts, executes commands, or calls the
+network; see [policy-impact.md](policy-impact.md).
 
 ### rules check flags
 
@@ -983,6 +990,55 @@ terminal `summary` object, distinguishing findings, enforcement eligibility,
 shell-parse coverage, malformed input, and evaluator failure. It is intended
 for downstream consumers that need a stable, versioned direct-evaluation
 result (see [`docs/schema/rules-test-result.v1.md`](schema/rules-test-result.v1.md)).
+
+### rules compare flags
+
+```
+--fixture FILE                  NDJSON events file to compare (required)
+--baseline-rules-dir DIR        baseline operator rules to add or replace by
+                                id (repeatable)
+--baseline-no-builtin-rules     baseline: load only --baseline-rules-dir rules
+--candidate-rules-dir DIR       candidate operator rules to add or replace by
+                                id (repeatable)
+--candidate-no-builtin-rules    candidate: load only --candidate-rules-dir rules
+--fail-on GATE                  opt-in regression gate; repeatable:
+                                new-finding, removed-finding,
+                                enforcement-expansion, severity-increase,
+                                coverage-degraded
+--json                          emit the rules-compare-result.v1 NDJSON stream;
+                                see
+                                docs/schema/rules-compare-result.v1.md
+```
+
+```
+numbat rules compare --fixture events.ndjson
+numbat rules compare --fixture events.ndjson \
+  --baseline-no-builtin-rules --baseline-rules-dir baseline-policy \
+  --candidate-no-builtin-rules --candidate-rules-dir candidate-policy \
+  --fail-on new-finding --fail-on enforcement-expansion
+numbat rules compare --json --fixture events.ndjson \
+  --candidate-rules-dir ./my-rules --fail-on coverage-degraded
+```
+
+Text output streams a catalog header, each catalog change, each changed event,
+and a terminal summary including `evaluation` and any coverage warning. `--json`
+emits `catalog_change` records sorted by rule id, changed/coverage/error
+`event_result` records in fixture order, and exactly one terminal `summary`.
+Catalog entries include a structural `definition_fingerprint` (SHA-256) that
+reports definition edits; it is not a semantic-equivalence proof or a
+confidentiality mechanism for secrets embedded in rule source. Offline `enforcement_eligible` means the
+evaluator proved an enforce-eligible match under the rule's gates; it never
+asserts that a host blocked anything. A malformed or non-event input line,
+oversized or truncated stream, or evaluator/sequence failure stops the
+comparison with `status: "partial"` and gates `unchecked`. `coverage-degraded`
+is relative to baseline; `summary.evaluation` reports absolute coverage
+reliability (`complete`, `degraded`, `incomplete`, or `indeterminate`).
+
+`rules compare` uses distinct exit codes: `0` completed with gates passed or
+none requested, `1` completed with a failed gate, `2` usage/configuration/
+fixture-open/rule-load error before the stream, `3` indeterminate/partial, and
+`4` handled stdout delivery failure. See [policy-impact.md](policy-impact.md)
+and the [synthetic demo](../examples/policy-impact/README.md).
 
 ## case bundles
 
@@ -1059,6 +1115,11 @@ or option-validation errors, and `1` for failures after validation, including
 rule or configuration loading, data, and output failures. The command sections
 above document additional scan and timeline conditions.
 
+- `rules compare` uses `0` for a completed comparison with passed or no
+  requested gates, `1` for a completed comparison with a failed gate, `2` for
+  usage/configuration/rule-load errors before the stream, `3` for an
+  indeterminate/partial comparison, and `4` for a handled stdout delivery
+  failure.
 - `collect` exits `0` after a graceful signal-driven shutdown and `1` for an
   initialization, listener, server, or sink failure.
 - `ship` keeps retrying delivery failures. SIGINT or SIGTERM stops it with `0`
