@@ -1,0 +1,8 @@
+# Synthetic demo baseline policy. No real secrets or endpoints.
+id: example.curl_pipe_shell
+version: "1.0"
+title: Curl piped directly to a shell
+description: A command downloaded a URL with curl and piped it to a shell.
+severity: high
+enforce: true
+expr: 'event.event_type == "command.exec" && event.command.contains("curl") && event.command.contains("| sh")'
