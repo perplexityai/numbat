@@ -242,10 +242,12 @@ func TestRulesCompareGatePassFailAndCorrectedPolicy(t *testing.T) {
 		compareEvent(t, model.Event{EventID: "e1", EventType: model.EventCommandExec, Command: "echo alpha", SessionID: "s1"})+
 			compareEvent(t, model.Event{EventID: "e2", EventType: model.EventCommandExec, Command: "echo beta", SessionID: "s1"}))
 
-	args := []string{"rules", "compare", "--json", "--fixture", fixture,
+	args := []string{
+		"rules", "compare", "--json", "--fixture", fixture,
 		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
 		"--candidate-no-builtin-rules", "--candidate-rules-dir", badDir,
-		"--fail-on", "new-finding", "--fail-on", "enforcement-expansion"}
+		"--fail-on", "new-finding", "--fail-on", "enforcement-expansion",
+	}
 	out, errb, code := runCLI(args...)
 	if code != 1 {
 		t.Fatalf("bad candidate exit = %d, want 1; stderr=%q stdout=%q", code, errb, out)
@@ -440,9 +442,11 @@ func TestRulesCompareOutputWriteFailureExit4(t *testing.T) {
 	for _, failAt := range []int{1, 2, 3} {
 		var errb bytes.Buffer
 		w := &failOnWrite{failAt: failAt, err: errors.New("synthetic write failure")}
-		code := run([]string{"rules", "compare", "--json", "--fixture", fixture,
+		code := run([]string{
+			"rules", "compare", "--json", "--fixture", fixture,
 			"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
-			"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir}, strings.NewReader(""), w, &errb)
+			"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+		}, strings.NewReader(""), w, &errb)
 		if code != 4 {
 			t.Fatalf("json failAt=%d exit = %d, want 4; stderr=%q", failAt, code, errb.String())
 		}
@@ -454,9 +458,11 @@ func TestRulesCompareOutputWriteFailureExit4(t *testing.T) {
 	// Text: header write fails -> exit 4 before comparison.
 	var errb bytes.Buffer
 	w := &failOnWrite{failAt: 1, err: errors.New("synthetic header failure")}
-	code := run([]string{"rules", "compare", "--fixture", fixture,
+	code := run([]string{
+		"rules", "compare", "--fixture", fixture,
 		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
-		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir}, strings.NewReader(""), w, &errb)
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+	}, strings.NewReader(""), w, &errb)
 	if code != 4 || !strings.Contains(errb.String(), "write rules-compare-result") {
 		t.Fatalf("text header failure exit=%d stderr=%q", code, errb.String())
 	}
@@ -464,9 +470,11 @@ func TestRulesCompareOutputWriteFailureExit4(t *testing.T) {
 	// Text: header (1), catalog (2), event (3), summary (4).
 	var errb2 bytes.Buffer
 	w = &failOnWrite{failAt: 4, err: errors.New("synthetic summary failure")}
-	code = run([]string{"rules", "compare", "--fixture", fixture,
+	code = run([]string{
+		"rules", "compare", "--fixture", fixture,
 		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
-		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir}, strings.NewReader(""), w, &errb2)
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+	}, strings.NewReader(""), w, &errb2)
 	if code != 4 || !strings.Contains(errb2.String(), "write rules-compare-result") {
 		t.Fatalf("text summary failure exit=%d stderr=%q", code, errb2.String())
 	}
@@ -497,10 +505,12 @@ func TestRulesCompareDeterministicReadOnlyAndNoSecretLeak(t *testing.T) {
 	}
 	sum := sha256.Sum256(before)
 
-	args := []string{"rules", "compare", "--json", "--fixture", fixture,
+	args := []string{
+		"rules", "compare", "--json", "--fixture", fixture,
 		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
 		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
-		"--fail-on", "new-finding", "--fail-on", "enforcement-expansion", "--fail-on", "severity-increase"}
+		"--fail-on", "new-finding", "--fail-on", "enforcement-expansion", "--fail-on", "severity-increase",
+	}
 	out1, errb1, code1 := runCLI(args...)
 	out2, errb2, code2 := runCLI(args...)
 	if code1 != 1 || code2 != 1 || errb1 != "" || errb2 != "" {
@@ -509,9 +519,11 @@ func TestRulesCompareDeterministicReadOnlyAndNoSecretLeak(t *testing.T) {
 	if out1 != out2 {
 		t.Fatalf("JSON output not byte-identical across runs:\n%s\n---\n%s", out1, out2)
 	}
-	textArgs := []string{"rules", "compare", "--fixture", fixture,
+	textArgs := []string{
+		"rules", "compare", "--fixture", fixture,
 		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
-		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir}
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+	}
 	text1, _, _ := runCLI(textArgs...)
 	text2, _, _ := runCLI(textArgs...)
 	if text1 != text2 {
