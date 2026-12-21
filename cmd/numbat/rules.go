@@ -51,6 +51,8 @@ func runRules(args []string, stdout, stderr io.Writer) int {
 		return runRulesList(args[1:], stdout, stderr)
 	case "test":
 		return runRulesTest(args[1:], stdout, stderr)
+	case "compare":
+		return runRulesCompare(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		rulesUsage(stdout)
 		return 0
@@ -66,10 +68,12 @@ func rulesUsage(w io.Writer) {
   numbat rules check [--rules-dir DIR ...] [--no-builtin-rules]
   numbat rules list [--rules-dir DIR ...] [--no-builtin-rules]
   numbat rules test --fixture FILE [--require-match] [--expect RULE_ID ...] [--expect-none] [--rules-dir DIR ...] [--no-builtin-rules]
+  numbat rules compare --fixture FILE [--baseline-rules-dir DIR ...] [--baseline-no-builtin-rules] [--candidate-rules-dir DIR ...] [--candidate-no-builtin-rules] [--fail-on GATE ...] [--json]
 
 check strictly loads and compiles rule files and runs companion tests without scanning artifacts.
 list prints compiled rule IDs, one per line.
-test evaluates NDJSON events from --fixture and prints rule_id<TAB>event_id for each match.`)
+test evaluates NDJSON events from --fixture and prints rule_id<TAB>event_id for each match.
+compare evaluates a baseline and candidate policy over --fixture events and reports policy impact.`)
 }
 
 // ruleFlags holds the rule-source flags shared by every rule-evaluating
