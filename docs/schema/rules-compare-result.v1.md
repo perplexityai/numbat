@@ -56,8 +56,8 @@ code.
 - Event `changes` entries are sorted by `(rule_id, via)`.
 - Catalog changes: `rule_added` or `rule_removed` alone, or for a rule on both
   sides, in order `rule_version_changed`, `rule_severity_changed`,
-  `rule_enforcement_eligibility_changed`, `rule_mode_changed`. At least one is
-  present.
+  `rule_enforcement_eligibility_changed`, `rule_mode_changed`,
+  `rule_definition_changed`. At least one is present.
 
 Stable match identity is `(fixture_line, event_id, rule_id, via)`. Version,
 severity, finding, and enforcement state are attributes, so a version bump,
@@ -77,7 +77,8 @@ does remove its matches.
     "rule_version": "1.0",
     "severity": "high",
     "enforcement_eligible": true,
-    "mode": "engine"
+    "mode": "engine",
+    "definition_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 }
 ```
@@ -91,14 +92,27 @@ does remove its matches.
   - `rule_version` (string, required)
   - `severity` (string, required): declared rule severity (`info`, `low`,
     `medium`, `high`, `critical`).
-  - `enforcement_eligible` (bool, required): whether the rule may block in live
-    enforce mode (accounting for shell-enforcement-safety).
+  - `enforcement_eligible` (bool, required): whether the rule declares
+    `enforce: true` and is otherwise eligible for the live enforce path. The
+    live path still checks mode and shell-enforcement-safety per event; this
+    catalog field does not prove any event was blocked.
   - `mode` (string enum, required): `engine` for a single-event rule,
     `sequence` for a sequence rule.
+  - `definition_fingerprint` (string, required): lowercase 64-hex SHA-256
+    digest of the effective detection definition and response fields not
+    already in catalog metadata: expression or ordered sequence steps plus
+    resolved window and finding cap, tags, and deny message. The encoding is
+    length-prefixed and deterministic. It detects source edits, including
+    whitespace/formatting edits, without exposing source, and is not a
+    confidentiality mechanism for secret material embedded in a rule
+    expression or message. Title and description edits do not change it. It is
+    a structural definition fingerprint, **not** a semantic-equivalence or
+    behavior proof.
 
 Catalog-only changes are reported but do not by themselves trigger gates.
-Expression-only rule edits produce no catalog change; observe their effect on
-`event_result` records and summary deltas.
+Expression and sequence-definition edits are reported as
+`rule_definition_changed` (with differing `definition_fingerprint` values) in
+addition to any observed effect on `event_result` records and summary deltas.
 
 ## event_result
 
@@ -201,6 +215,7 @@ Expression-only rule edits produce no catalog change; observe their effect on
   "type": "summary",
   "schema_version": "rules-compare-result.v1",
   "status": "completed",
+  "evaluation": "complete",
   "gate_outcome": "failed",
   "events_compared": 4,
   "events_with_changes": 1,
@@ -242,10 +257,23 @@ Expression-only rule edits produce no catalog change; observe their effect on
 - `status` (string enum, required): `completed` if every fixture line was
   processed, `partial` if a line stopped the comparison. A `completed` run can
   still fail gates; see `gate_outcome`.
+- `evaluation` (string enum, required): evaluation reliability relative to the
+  supplied fixture and effective catalogs, independent of gate outcomes:
+  - `complete`: every compared event had shell-parse coverage `ok` on both
+    sides.
+  - `degraded`: no side had `unusable`, and at least one side had `degraded`
+    shell-parse coverage on at least one event. Shell-dependent matches may be
+    incomplete even if gates pass.
+  - `incomplete`: at least one compared event had `unusable` shell-parse
+    coverage on a side. Shell-dependent rules or steps without a
+    `shell_parse_failed` guard were not evaluated on that event.
+  - `indeterminate`: `status` is `partial`; no reliable conclusion is claimed.
 - `gate_outcome` (string enum, required): `not_requested` (no gates and
   completed), `passed` (completed, all requested gates passed), `failed`
   (completed, at least one requested gate failed), or `unchecked` (partial run;
-  every requested gate is also reported with outcome `unchecked`).
+  every requested gate is also reported with outcome `unchecked`). A passed
+  outcome is relative to the requested gates and does not imply
+  `evaluation == "complete"`.
 - `events_compared` (int, required): fixture lines that reached both sides'
   evaluation, including a final line that ended in `evaluation_failure`.
   Malformed/non-event/scan failures are excluded.
@@ -254,7 +282,9 @@ Expression-only rule edits produce no catalog change; observe their effect on
 - `baseline_rules`, `candidate_rules` (int, required): compiled effective rule
   counts.
 - `baseline_enforce_eligible_rules`, `candidate_enforce_eligible_rules` (int,
-  required): compiled rules that may block in live enforce mode.
+  required): compiled rules that declare `enforce: true` and are eligible for
+  the live enforce path. This catalog count does not prove any event was
+  blocked; the live path also checks mode and shell-enforcement-safety.
 - `baseline_matches`, `candidate_matches` (int, required): total observed match
   identities across compared events, including identities with
   `finding: false, enforcement_eligible: true`. Matches per event can exceed the
@@ -286,7 +316,8 @@ Expression-only rule edits produce no catalog change; observe their effect on
 - `gates` (array, optional): present only when at least one `--fail-on` gate
   was requested; deduplicated and listed in canonical order: `new-finding`,
   `removed-finding`, `enforcement-expansion`, `severity-increase`,
-  `coverage-degraded`.
+  `coverage-degraded`. Gate outcomes are relative; they do not imply
+  `evaluation == "complete"`.
   - `gate` (string enum, required)
   - `outcome` (string enum, required): `passed`, `failed`, or `unchecked`.
   - `violations` (int, required): number of observed changes triggering the
@@ -310,7 +341,11 @@ Expression-only rule edits produce no catalog change; observe their effect on
 - `severity-increase` counts `severity_changed` changes where candidate
   severity ranks higher than baseline (`info` < `low` < `medium` < `high` <
   `critical`). Lowering severity is reported but never counts.
-- `coverage-degraded` counts events with coverage `change: "regressed"`.
+- `coverage-degraded` counts events with coverage `change: "regressed"` (the
+  candidate's shell-parse coverage is worse than the baseline's). It is
+  relative: equal `degraded` or `unusable` coverage on both sides does not fail
+  this gate. Absolute judgment is reported by `summary.evaluation`; consumers
+  requiring complete shell analysis should check that field.
 
 Each change contributes at most once per gate. On a partial run gates are
 `unchecked` regardless of earlier observed violations; no pass or fail is

@@ -1021,13 +1021,17 @@ numbat rules compare --json --fixture events.ndjson \
 ```
 
 Text output streams a catalog header, each catalog change, each changed event,
-and a terminal summary. `--json` emits `catalog_change` records sorted by rule
-id, changed/coverage/error `event_result` records in fixture order, and exactly
-one terminal `summary`. Offline `enforcement_eligible` means the evaluator
-proved an enforce-eligible match under the rule's gates; it never asserts that
-a host blocked anything. A malformed or non-event input line, oversized or
-truncated stream, or evaluator/sequence failure stops the comparison with
-`status: "partial"` and gates `unchecked`.
+and a terminal summary including `evaluation` and any coverage warning. `--json`
+emits `catalog_change` records sorted by rule id, changed/coverage/error
+`event_result` records in fixture order, and exactly one terminal `summary`.
+Catalog entries include a structural `definition_fingerprint` for definition
+edits without source exposure. Offline `enforcement_eligible` means the
+evaluator proved an enforce-eligible match under the rule's gates; it never
+asserts that a host blocked anything. A malformed or non-event input line,
+oversized or truncated stream, or evaluator/sequence failure stops the
+comparison with `status: "partial"` and gates `unchecked`. `coverage-degraded`
+is relative to baseline; `summary.evaluation` reports absolute coverage
+reliability (`complete`, `degraded`, `incomplete`, or `indeterminate`).
 
 `rules compare` uses distinct exit codes: `0` completed with gates passed or
 none requested, `1` completed with a failed gate, `2` usage/configuration/

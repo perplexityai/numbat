@@ -25,8 +25,17 @@ echo "== 2. Over-broad candidate: gates fail (exit 1) =="
 echo "exit=$?"
 
 echo
-echo "== 3. Corrected candidate: same gates pass (exit 0) =="
-"$NUMBAT" rules compare \
+echo "== 3. Same failure as machine-readable NDJSON evidence (exit 1) =="
+"$NUMBAT" rules compare --json \
+  --fixture "$FIXTURE" \
+  --baseline-no-builtin-rules --baseline-rules-dir "$DIR/baseline/rules" \
+  --candidate-no-builtin-rules --candidate-rules-dir "$DIR/candidate/rules" \
+  --fail-on new-finding --fail-on enforcement-expansion
+echo "exit=$?"
+
+echo
+echo "== 4. Corrected candidate: same gates pass with JSON evidence (exit 0) =="
+"$NUMBAT" rules compare --json \
   --fixture "$FIXTURE" \
   --baseline-no-builtin-rules --baseline-rules-dir "$DIR/baseline/rules" \
   --candidate-no-builtin-rules --candidate-rules-dir "$DIR/corrected/rules" \

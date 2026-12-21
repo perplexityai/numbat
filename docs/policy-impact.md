@@ -66,9 +66,19 @@ directories or files are rejected before the stream starts.
 Before reading the fixture, the comparison snapshots each compiled catalog and
 emits a `catalog_change` record for every rule difference, sorted by rule id.
 Change kinds are `rule_added`, `rule_removed`, `rule_version_changed`,
-`rule_severity_changed`, `rule_enforcement_eligibility_changed`, and
-`rule_mode_changed` (`engine` versus `sequence`). Expression-only edits are not
-visible as catalog changes; they appear as event-level match changes.
+`rule_severity_changed`, `rule_enforcement_eligibility_changed`,
+`rule_mode_changed` (`engine` versus `sequence`), and
+`rule_definition_changed`.
+
+Each catalog entry carries `definition_fingerprint`, a deterministic SHA-256
+digest of the effective detection definition that is not already catalog
+metadata: the expression or ordered sequence steps plus resolved window and
+finding cap, tags, and deny message. It detects source edits, including
+formatting-only edits, without exposing rule source and without running a
+second compiler. It is not a confidentiality mechanism for secret material
+embedded in a rule expression or message. It ignores title and description and is **not** a proof of
+semantic equivalence. Fingerprint changes are reported as catalog changes and
+also appear as event-level match changes when they affect the fixture.
 
 Catalog differences are reported but do **not** trigger gates by themselves.
 Enabling an unused rule, or bumping a rule version with no match change, is
@@ -137,8 +147,24 @@ health is worse than the baseline's (`ok` < `degraded` < `unusable`),
 `improved` when it is better, otherwise no change is reported. The summary
 aggregates per-side counts and regression/improvement totals. A degraded or
 unusable shell analysis is not a crash: it is reported as coverage and only
-fails the `coverage-degraded` gate if that gate is requested. A tracker error
-that is not a shell-analysis diagnostic is an evaluator failure.
+fails the relative `coverage-degraded` gate if that gate is requested. A
+tracker error that is not a shell-analysis diagnostic is an evaluator failure.
+
+Because `coverage-degraded` is relative, two policies can both have degraded or
+unusable shell analysis and still pass that gate. The summary therefore also
+reports an absolute `evaluation` classification:
+
+- `complete`: every compared event had `shell_parse: ok` on both sides.
+- `degraded`: no side had `unusable`, and at least one side had `degraded`.
+- `incomplete`: at least one side had `unusable` shell analysis.
+- `indeterminate`: the run stopped early with `status: "partial"`.
+
+These classes describe evaluation reliability relative to the supplied fixture
+and effective catalogs; they do not assert anything about unseen traffic.
+Text output prints `evaluation=...` and a `coverage_note` whenever evaluation
+is not complete. Consumers that require reliable shell analysis should require
+`summary.evaluation == "complete"` in addition to a passing gate outcome; a
+passing `coverage-degraded` gate only means coverage did not regress.
 
 The run is conservative about incomplete evidence. A malformed JSON line,
 event-validation failure, non-event record, non-empty record_type rejection,
@@ -167,6 +193,12 @@ its violation count. A violation is counted per change on an event. Requested
 gates that are not observed pass; if no gates are requested the summary reports
 `gate_outcome: "not_requested"` and the command exits 0 on a completed run.
 
+Gate outcomes describe observed changes, not absolute evaluation confidence. A
+completed run with equally degraded or unusable coverage on both sides passes
+`coverage-degraded` and exits 0; inspect `summary.evaluation` when complete
+shell analysis is a requirement. `coverage-degraded` semantics are unchanged
+and no separate absolute-coverage gate is defined.
+
 ### Exit codes
 
 | Exit | Meaning |
@@ -185,9 +217,10 @@ indeterminate, not a clean pass.
 
 ## Output
 
-Text mode prints a one-line catalog header, each catalog change, each changed
-event with its rule changes, and a terminal summary of counts, deltas, coverage,
-gates, and any stopping line.
+Text mode prints a one-line catalog header, each catalog change (including a
+shortened definition fingerprint), each changed event with its rule changes,
+and a terminal summary of counts, deltas, coverage, evaluation, gates, and any
+stopping line.
 
 `--json` emits one JSON object per line, matching the text records one-to-one:
 
@@ -225,8 +258,13 @@ paths, content previews, or other raw event fields. See
   offending metadata value (for example an invalid `event_type` or tag), but
   never commands, tool payloads, or content previews. Treat fixtures as
   untrusted and avoid secrets in metadata. Text output quotes any echoed field
-  containing control characters so it cannot inject lines or terminal
-  sequences; JSON output escapes them per JSON encoding.
+  containing a non-printable rune (controls, line separators, bidirectional
+  format characters, and other non-printable runes) so it cannot inject lines,
+  escape sequences, or visual reordering into a terminal. JSON output is valid
+  JSON and escapes control characters and line separators per JSON encoding;
+  bidirectional format characters remain valid string content, so consumers
+  that display decoded JSON strings in a terminal should treat them as
+  untrusted text.
 - The fixture is an explicit input. The command never auto-discovers agent
   session histories and never uploads fixtures or reports.
 

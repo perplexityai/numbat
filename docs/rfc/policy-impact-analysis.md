@@ -24,7 +24,8 @@ quota-suppressed sequence enforcement matches, and coverage regressions.
   per-side evaluator and tracker state. Do not introduce a parallel policy
   engine, a new module, dependencies, cgo, backend, cloud component, or
   mandatory AI.
-- Report catalog differences, per-event match/finding/enforcement/attribute
+- Report catalog differences (including a source-definition fingerprint for
+  expression/sequence edits), per-event match/finding/enforcement/attribute
   changes under stable identity, and coverage uncertainty (shell-parse
   degradation, tracker activation, malformed input, evaluator failures,
   sequence state, quotas, partial streams).
@@ -69,7 +70,12 @@ monitoring, or storage packages) with a pure `Compare(io.Reader, *rule.Engine,
 *rule.Engine, Options, Sink) (Summary, error)` function. It performs no file,
 network, clock, or environment access. The CLI owns flags, fixture opening,
 rule loading, and output delivery. Engine inspection is additive:
-`rule.CatalogRule` and `Engine.Catalog()` return a read-only metadata snapshot.
+`rule.CatalogRule` and `Engine.Catalog()` return a read-only metadata snapshot,
+including a deterministic structural `DefinitionFingerprint` (length-prefixed
+SHA-256 over effective expressions/steps/window/cap/tags/deny message) that
+detects definition edits without exposing source or adding a second compiler.
+The digest is not a confidentiality mechanism for secrets embedded in rule
+expressions, and it is not a semantic-equivalence proof.
 
 ### Semantics
 
@@ -93,9 +99,14 @@ rule loading, and output delivery. Engine inspection is additive:
   validation.
 - Coverage: per-event per-side `shell_parse` and `sequence_tracker_active`;
   candidate worse than baseline is a regression, better is an improvement.
+  `coverage-degraded` stays relative, while summary `evaluation`
+  (`complete`/`degraded`/`incomplete`/`indeterminate`) distinguishes absolute
+  coverage reliability so equally degraded or unusable policies are not
+  misread as reliable even though no regression occurred.
 - Gates: `new-finding`, `removed-finding`, `enforcement-expansion`,
   `severity-increase`, `coverage-degraded`, evaluated only on observed event
-  changes. Catalog-only differences are reported, not gated.
+  changes. Catalog-only differences are reported, not gated. A passing gate
+  outcome is not a claim of complete coverage.
 - Output: catalog changes sorted by rule id first, then changed/coverage/error
   events in fixture order, then one terminal summary. Text mirrors JSON.
   Memory is bounded by the scanner line buffer (64 MiB cap), catalog size, and
