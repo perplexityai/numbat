@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/perplexityai/numbat/internal/policyimpact"
 	"github.com/perplexityai/numbat/internal/version"
@@ -165,9 +167,22 @@ type compareTextSink struct {
 	w io.Writer
 }
 
+// textSafe keeps echoed identifiers, versions, and diagnostics on one line in
+// human-readable output. Fixture events and rule metadata can contain control
+// characters; JSON output already escapes them, so text mode quotes any value
+// that would otherwise inject lines or terminal control sequences.
+func textSafe(value string) string {
+	if !strings.ContainsFunc(value, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}) {
+		return value
+	}
+	return strconv.Quote(value)
+}
+
 func (s *compareTextSink) CatalogChange(change policyimpact.CatalogChange) error {
 	_, err := fmt.Fprintf(s.w, "catalog %s changes=%s baseline=[%s] candidate=[%s]\n",
-		change.RuleID,
+		textSafe(change.RuleID),
 		strings.Join(change.Changes, ","),
 		formatCatalogEntry(change.Baseline),
 		formatCatalogEntry(change.Candidate),
@@ -179,7 +194,7 @@ func (s *compareTextSink) Event(result policyimpact.EventResult) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "event line=%d", result.FixtureLine)
 	if result.EventID != "" {
-		fmt.Fprintf(&b, " event_id=%s", result.EventID)
+		fmt.Fprintf(&b, " event_id=%s", textSafe(result.EventID))
 	}
 	fmt.Fprintf(&b, " status=%s", result.Status)
 	if result.Coverage != nil {
@@ -191,7 +206,7 @@ func (s *compareTextSink) Event(result policyimpact.EventResult) error {
 	b.WriteByte('\n')
 	for _, change := range result.Changes {
 		fmt.Fprintf(&b, "  rule=%s via=%s changes=%s baseline=[%s] candidate=[%s]\n",
-			change.RuleID,
+			textSafe(change.RuleID),
 			change.Via,
 			strings.Join(change.Changes, ","),
 			formatMatchState(change.Baseline),
@@ -199,13 +214,13 @@ func (s *compareTextSink) Event(result policyimpact.EventResult) error {
 		)
 	}
 	for _, e := range result.BaselineEvaluatorErrors {
-		fmt.Fprintf(&b, "  baseline_error rule=%s message=%s\n", e.RuleID, e.Message)
+		fmt.Fprintf(&b, "  baseline_error rule=%s message=%s\n", textSafe(e.RuleID), textSafe(e.Message))
 	}
 	for _, e := range result.CandidateEvaluatorErrors {
-		fmt.Fprintf(&b, "  candidate_error rule=%s message=%s\n", e.RuleID, e.Message)
+		fmt.Fprintf(&b, "  candidate_error rule=%s message=%s\n", textSafe(e.RuleID), textSafe(e.Message))
 	}
 	if result.Error != nil {
-		fmt.Fprintf(&b, "  error kind=%s message=%s\n", result.Error.Kind, result.Error.Message)
+		fmt.Fprintf(&b, "  error kind=%s message=%s\n", result.Error.Kind, textSafe(result.Error.Message))
 	}
 	_, err := io.WriteString(s.w, b.String())
 	return err
@@ -216,7 +231,7 @@ func formatCatalogEntry(entry *policyimpact.CatalogEntry) string {
 		return "-"
 	}
 	return fmt.Sprintf("v=%s sev=%s enforce_eligible=%t mode=%s",
-		entry.RuleVersion, entry.Severity, entry.EnforceEligible, entry.Mode)
+		textSafe(entry.RuleVersion), textSafe(entry.Severity), entry.EnforceEligible, entry.Mode)
 }
 
 func formatMatchState(state *policyimpact.MatchState) string {
@@ -224,7 +239,7 @@ func formatMatchState(state *policyimpact.MatchState) string {
 		return "-"
 	}
 	return fmt.Sprintf("v=%s sev=%s finding=%t enforcement_eligible=%t",
-		state.RuleVersion, state.Severity, state.Finding, state.EnforcementEligible)
+		textSafe(state.RuleVersion), textSafe(state.Severity), state.Finding, state.EnforcementEligible)
 }
 
 func writeCompareSummaryText(w io.Writer, s policyimpact.Summary) error {

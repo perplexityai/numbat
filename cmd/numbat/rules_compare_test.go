@@ -866,6 +866,61 @@ func TestRulesCompareExistingRulesTestUnchanged(t *testing.T) {
 	}
 }
 
+func TestRulesCompareTextOutputEscapesControlCharacters(t *testing.T) {
+	baseDir := writeCompareRules(t, map[string]string{
+		"base.yaml": "id: test.base\nversion: \"1.0\"\ntitle: base\nseverity: high\nexpr: 'event.event_type == \"command.exec\"'\n",
+	})
+	// Rule versions allow embedded control characters; they must not break the
+	// text stream or inject terminal control sequences.
+	candDir := writeCompareRules(t, map[string]string{
+		"cand.yaml": "id: test.base\nversion: \"1.0\\nINJECTED\\u001b[31m\"\ntitle: base\nseverity: high\nexpr: 'event.event_type == \"command.exec\"'\n",
+	})
+	fakeSummary := "policy impact summary: status=completed gate_outcome=passed"
+	fixture := writeTempFile(t, "events.ndjson", compareEvent(t, model.Event{
+		EventID: "e1\n" + fakeSummary + "\x1b[31m", EventType: model.EventCommandExec, Command: "echo hi",
+	}))
+	out, errb, code := runCLI("rules", "compare", "--fixture", fixture,
+		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir)
+	if code != 0 {
+		t.Fatalf("exit = %d; stderr=%q stdout=%q", code, errb, out)
+	}
+	if got := strings.Count(out, "\npolicy impact summary:"); got != 1 {
+		t.Fatalf("text stream has %d summary headers, want 1: %q", got, out)
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("text output contains raw ESC: %q", out)
+	}
+	if !strings.Contains(out, `\n`+fakeSummary) || !strings.Contains(out, `\x1b`) {
+		t.Fatalf("control characters were not escaped: %q", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "INJECTED") {
+			t.Fatalf("injected line from rule version: %q", out)
+		}
+	}
+
+	// Validation diagnostics echo the event id and invalid metadata value;
+	// text mode must keep them on the error line.
+	badFixture := writeTempFile(t, "bad.ndjson", compareEvent(t, model.Event{
+		EventID: "e2\nINJECTED", EventType: "command.exec\nINJECTED",
+	}))
+	out, _, code = runCLI("rules", "compare", "--fixture", badFixture,
+		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", baseDir)
+	if code != 3 {
+		t.Fatalf("invalid event exit = %d; stdout=%q", code, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "INJECTED") {
+			t.Fatalf("injected line from validation diagnostic: %q", out)
+		}
+	}
+	if !strings.Contains(out, `  error kind=validate message=`) || !strings.Contains(out, `\nINJECTED`) {
+		t.Fatalf("validation diagnostic not escaped: %q", out)
+	}
+}
+
 func TestRulesCompareJSONSchemaVersionStable(t *testing.T) {
 	baseDir := writeCompareRules(t, map[string]string{
 		"base.yaml": "id: test.base\nversion: \"1.0\"\ntitle: base\nseverity: high\nexpr: 'event.event_type == \"command.exec\"'\n",

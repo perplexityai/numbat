@@ -214,12 +214,19 @@ paths, content previews, or other raw event fields. See
   commands are parsed only as existing evaluator input and are never executed.
 - No network calls, DNS lookups, or telemetry occur. Rules and fixtures are
   loaded only from the explicit directories and file passed on the command line.
-- Output contains metadata only, so redaction is preserved by construction.
-  Exported event records (`scan --emit events`) are already redacted and may omit
-  content that content-dependent rules need; comparing them is safe, but a
-  match change may reflect redaction/truncation rather than a pure policy
-  difference. Use the same corpus for baseline and candidate and note this
-  qualification in CI.
+- Output contains metadata only, so redaction is preserved by construction. It
+  never includes event commands, tool payloads, event file paths, or content
+  previews. Exported event records (`scan --emit events`) are already redacted
+  and may omit content that content-dependent rules need; comparing them is
+  safe, but a match change may reflect redaction/truncation rather than a pure
+  policy difference. Use the same corpus for baseline and candidate and note
+  this qualification in CI.
+- Malformed-record diagnostics can echo the invalid line's `event_id` and the
+  offending metadata value (for example an invalid `event_type` or tag), but
+  never commands, tool payloads, or content previews. Treat fixtures as
+  untrusted and avoid secrets in metadata. Text output quotes any echoed field
+  containing control characters so it cannot inject lines or terminal
+  sequences; JSON output escapes them per JSON encoding.
 - The fixture is an explicit input. The command never auto-discovers agent
   session histories and never uploads fixtures or reports.
 
