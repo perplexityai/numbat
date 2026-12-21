@@ -1,0 +1,6 @@
+id: example.dotenv_read
+version: "1.0"
+title: Environment file read
+description: A command or tool read a .env file.
+severity: medium
+expr: 'event.event_type == "file.read" && event.file_path.endsWith(".env")'

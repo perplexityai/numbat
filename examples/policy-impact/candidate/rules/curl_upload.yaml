@@ -1,0 +1,9 @@
+# Candidate policy: an over-broad new rule that flags every HTTP POST upload.
+# It triggers the new-finding and enforcement-expansion gates on the demo corpus.
+id: example.curl_upload
+version: "1.0"
+title: Curl data upload
+description: A command uploaded data with curl.
+severity: high
+enforce: true
+expr: 'event.event_type == "command.exec" && event.command.contains("curl") && (event.command.contains(" -X POST") || event.command.contains(" --data"))'

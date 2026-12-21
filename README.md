@@ -31,6 +31,10 @@ synchronous pre-action hooks; see the [enforcement guide](docs/enforcement.md).
   bundle is opt-in.
 - **Inventory and investigation tools** for read-only agent discovery,
   per-session timelines, and portable case bundles with SHA-256 manifests.
+- **Offline policy impact analysis** with `numbat rules compare`: deterministic
+  baseline-vs-candidate comparison over an explicit event fixture, with stable
+  finding identity, coverage uncertainty, versioned JSON output, and opt-in CI
+  regression gates.
 - **Single-binary distribution** for macOS, Linux, and Windows, built without
   cgo.
 
@@ -258,7 +262,8 @@ contract, flags, and sinks. For rollout patterns and output durability, see
 - Inventory and investigation: `agents`, `scan`, and `timeline`
 - Live capture: `hook install`, `hook status`, `hook uninstall`, and `collect`
 - Record delivery: `ship`
-- Rule development: `rules check`, `rules list`, and `rules test`
+- Rule development: `rules check`, `rules list`, `rules test`, and
+  `rules compare`
 - Case bundles: `case build` and `case verify`
 
 Run `numbat --help` for the complete command list or
@@ -283,8 +288,12 @@ reference: [docs/cli.md](docs/cli.md).
   output delivery.
 - [Enforcement](docs/enforcement.md): blocking semantics and failure behavior.
 - [Rules](docs/rules.md): custom rule format, CEL fields, tests, and sequences.
+- [Policy impact analysis](docs/policy-impact.md): offline baseline-vs-candidate
+  comparison, gates, coverage limits, and CI workflow.
 - [Built-in rules](docs/rule-catalog.md): shipped detection coverage.
 - [Record schemas](docs/schema/v0.5.0/): JSON Schemas for the current wire format.
+- [Comparison schema](docs/schema/rules-compare-result.v1.md): the
+  `rules-compare-result.v1` NDJSON contract.
 
 ## Scope
 

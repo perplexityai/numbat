@@ -1,0 +1,10 @@
+# Corrected policy: the new rule is narrowed to .env uploads, so the demo
+# corpus produces no new finding and the gates pass. The rule is still
+# present in the effective catalog and is reported as a catalog change.
+id: example.curl_upload
+version: "1.0"
+title: Curl environment-file upload
+description: A command uploaded a .env file with curl.
+severity: high
+enforce: true
+expr: 'event.event_type == "command.exec" && event.command.contains("curl") && event.command.contains("--data-binary @") && event.command.contains(".env")'
