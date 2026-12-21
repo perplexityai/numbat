@@ -1,6 +1,7 @@
 package policyimpact
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -264,6 +265,43 @@ func (r *repeatReader) Read(p []byte) (int, error) {
 	}
 	r.remaining -= int64(n)
 	return n, nil
+}
+
+type canceledAfterLineReader struct {
+	line []byte
+	err  error
+}
+
+func (r *canceledAfterLineReader) Read(p []byte) (int, error) {
+	if len(r.line) > 0 {
+		n := copy(p, r.line)
+		r.line = r.line[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestCompareCanceledStreamIsIndeterminate(t *testing.T) {
+	base := mustEngine(t, ruleExpr("test.rule", "echo base"))
+	cand := mustEngine(t, ruleExpr("test.rule", "echo base"), ruleExpr("test.extra", "echo extra"))
+	first := eventLine(t, cmdEvent("e1", "echo extra")) + "\n"
+	reader := &canceledAfterLineReader{line: []byte(first), err: context.Canceled}
+	summary, err := Compare(reader, base, cand, Options{Gates: []Gate{GateNewFinding}}, nil)
+	if err != nil {
+		t.Fatalf("Compare: %v", err)
+	}
+	if summary.Status != StatusPartial || summary.GateOutcome != GateOutcomeUnchecked {
+		t.Fatalf("canceled summary = %+v", summary)
+	}
+	if summary.EventsCompared != 1 || summary.FindingsAdded != 1 {
+		t.Fatalf("completed lines should still be summarized: %+v", summary)
+	}
+	if summary.StoppedAt == nil || summary.StoppedAt.FixtureLine != 2 || summary.StoppedAt.Reason != EventStatusMalformedInput {
+		t.Fatalf("stopped_at = %+v", summary.StoppedAt)
+	}
+	if len(summary.Gates) != 1 || summary.Gates[0].Outcome != GateOutcomeUnchecked {
+		t.Fatalf("gates = %+v", summary.Gates)
+	}
 }
 
 func TestCompareEngineEvaluationFailureIsIndeterminate(t *testing.T) {
