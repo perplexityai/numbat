@@ -710,6 +710,43 @@ func (e *Engine) RuleIDs() []string {
 	return ids
 }
 
+// Compiled rule evaluation modes reported by Catalog.
+const (
+	RuleModeEngine   = "engine"
+	RuleModeSequence = "sequence"
+)
+
+// CatalogRule is a read-only snapshot of one compiled rule's identity and
+// policy attributes. It carries no CEL source and cannot mutate the engine.
+type CatalogRule struct {
+	ID              string
+	Version         string
+	Severity        string
+	EnforceEligible bool
+	Mode            string
+}
+
+// Catalog returns a snapshot of every enabled compiled rule in load order for
+// read-only inspection (for example, comparing two effective policies). It is
+// additive to the evaluator surface and does not change evaluation semantics.
+func (e *Engine) Catalog() []CatalogRule {
+	out := make([]CatalogRule, len(e.rules))
+	for i, c := range e.rules {
+		mode := RuleModeEngine
+		if c.seq != nil {
+			mode = RuleModeSequence
+		}
+		out[i] = CatalogRule{
+			ID:              c.rule.ID,
+			Version:         c.rule.Version,
+			Severity:        c.rule.Severity,
+			EnforceEligible: c.rule.IsEnforceEligible(),
+			Mode:            mode,
+		}
+	}
+	return out
+}
+
 // EvalError names an individual rule whose CEL program failed at runtime for
 // one event. It is emitted by EvalDetailed so consumers can attribute a
 // failure to a specific rule without parsing a joined error string.
