@@ -408,7 +408,7 @@ func TestCompareCoverageImprovementPassesGate(t *testing.T) {
 	}
 	fixture := fixtureOf(t, cmdEvent("e1", strings.Join(parts, "; ")))
 	summary, sink := runCompare(t, fixture, base, cand, GateCoverageDegraded)
-	if summary.Status != StatusCompleted || summary.GateOutcome != GateOutcomePassed {
+	if summary.Status != StatusCompleted || summary.GateOutcome != GateOutcomePassed || summary.Evaluation != EvaluationDegraded {
 		t.Fatalf("summary = %+v", summary)
 	}
 	if summary.Coverage.BaselineShellParse.Degraded != 1 || summary.Coverage.CandidateShellParse.OK != 1 || summary.Coverage.Improvements != 1 || summary.Coverage.Regressions != 0 {
@@ -416,5 +416,65 @@ func TestCompareCoverageImprovementPassesGate(t *testing.T) {
 	}
 	if len(sink.events) != 1 || sink.events[0].Coverage == nil || sink.events[0].Coverage.Change != CoverageImproved {
 		t.Fatalf("events = %+v", sink.events)
+	}
+}
+
+func TestCompareEqualDegradedCoverageReportsEvaluationWithoutRelativeFailure(t *testing.T) {
+	eng := mustEngine(t,
+		rule.Rule{ID: "base.rule", Expr: `event.event_type == "command.exec"`},
+		rule.Rule{ID: "shell.never", Expr: `shell_commands.exists(command, command.name == "never")`},
+	)
+	parts := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		parts = append(parts, "true")
+	}
+	fixture := fixtureOf(t, cmdEvent("e1", strings.Join(parts, "; ")))
+	summary, sink := runCompare(t, fixture, eng, eng, GateCoverageDegraded, GateNewFinding)
+	if summary.Status != StatusCompleted || summary.Evaluation != EvaluationDegraded {
+		t.Fatalf("summary status=%q evaluation=%q", summary.Status, summary.Evaluation)
+	}
+	if summary.Coverage.BaselineShellParse.Degraded != 1 || summary.Coverage.CandidateShellParse.Degraded != 1 ||
+		summary.Coverage.Regressions != 0 || summary.Coverage.Improvements != 0 {
+		t.Fatalf("coverage = %+v", summary.Coverage)
+	}
+	// Coverage is equally degraded on both sides: the relative coverage gate
+	// passes, but the summary records degraded evaluation for consumers that
+	// require reliable shell analysis.
+	if summary.GateOutcome != GateOutcomePassed {
+		t.Fatalf("gate_outcome = %q, gates = %+v", summary.GateOutcome, summary.Gates)
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("equal coverage and unchanged matches should emit no event_result: %+v", sink.events)
+	}
+}
+
+func TestCompareEqualUnusableCoverageReportsIncompleteEvaluation(t *testing.T) {
+	eng := mustEngine(t,
+		rule.Rule{ID: "base.rule", Expr: `event.event_type == "session.end"`},
+		rule.Rule{ID: "shell.never", Expr: `shell_commands.exists(command, command.name == "never")`},
+	)
+	fixture := fixtureOf(t, cmdEvent("u1", `echo "unterminated`))
+	summary, sink := runCompare(t, fixture, eng, eng, GateCoverageDegraded)
+	if summary.Status != StatusCompleted || summary.Evaluation != EvaluationIncomplete {
+		t.Fatalf("summary status=%q evaluation=%q", summary.Status, summary.Evaluation)
+	}
+	if summary.Coverage.BaselineShellParse.Unusable != 1 || summary.Coverage.CandidateShellParse.Unusable != 1 || summary.Coverage.Regressions != 0 {
+		t.Fatalf("coverage = %+v", summary.Coverage)
+	}
+	if summary.GateOutcome != GateOutcomePassed {
+		t.Fatalf("relative gate should pass on equal unusable coverage: %+v", summary.Gates)
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("equal unusable coverage should emit no event_result: %+v", sink.events)
+	}
+}
+
+func TestCompareEvaluationClassificationOnPartialRun(t *testing.T) {
+	base := mustEngine(t, ruleExpr("test.rule", "echo base"))
+	cand := mustEngine(t, ruleExpr("test.rule", "echo base"))
+	fixture := eventLine(t, cmdEvent("e1", "echo base")) + "\n{not json\n"
+	summary, _ := runCompare(t, fixture, base, cand, GateNewFinding)
+	if summary.Status != StatusPartial || summary.Evaluation != EvaluationIndeterminate {
+		t.Fatalf("summary status=%q evaluation=%q", summary.Status, summary.Evaluation)
 	}
 }

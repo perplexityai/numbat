@@ -316,6 +316,7 @@ loop:
 	}
 
 	summary.Gates = make([]GateOutcome, 0, len(gates))
+	summary.Evaluation = classifyEvaluation(summary.Status, summary.Coverage)
 	switch {
 	case summary.Status == StatusPartial:
 		summary.GateOutcome = GateOutcomeUnchecked
@@ -444,26 +445,47 @@ func classifyShellParse(diag rule.EvalDiagnostics) string {
 	return ShellParseUnusable
 }
 
-// diffCatalogs compares compiled rule snapshots by stable rule id. Expression
-// body changes without metadata changes are intentionally not represented here;
-// they appear as event-level match differences.
+// classifyEvaluation separates shell-analysis coverage quality from stream
+// completion and gate outcome. A partial run is indeterminate; a completed run
+// with unusable coverage is incomplete, with degraded-only coverage is
+// degraded, and with ok coverage on both sides is complete relative to the
+// supplied fixture.
+func classifyEvaluation(status string, coverage CoverageSummary) string {
+	if status != StatusCompleted {
+		return EvaluationIndeterminate
+	}
+	base, cand := coverage.BaselineShellParse, coverage.CandidateShellParse
+	if base.Unusable > 0 || cand.Unusable > 0 {
+		return EvaluationIncomplete
+	}
+	if base.Degraded > 0 || cand.Degraded > 0 {
+		return EvaluationDegraded
+	}
+	return EvaluationComplete
+}
+
+// diffCatalogs compares compiled rule snapshots by stable rule id. Definition
+// edits are represented by the structural definition fingerprint; their effect
+// on a fixture is additionally represented as event-level match differences.
 func diffCatalogs(baseline, candidate *rule.Engine) ([]CatalogChange, CatalogSummary) {
 	base := make(map[string]CatalogEntry, baseline.Len())
 	for _, r := range baseline.Catalog() {
 		base[r.ID] = CatalogEntry{
-			RuleVersion:     r.Version,
-			Severity:        r.Severity,
-			EnforceEligible: r.EnforceEligible,
-			Mode:            r.Mode,
+			RuleVersion:           r.Version,
+			Severity:              r.Severity,
+			EnforceEligible:       r.EnforceEligible,
+			Mode:                  r.Mode,
+			DefinitionFingerprint: r.DefinitionFingerprint,
 		}
 	}
 	cand := make(map[string]CatalogEntry, candidate.Len())
 	for _, r := range candidate.Catalog() {
 		cand[r.ID] = CatalogEntry{
-			RuleVersion:     r.Version,
-			Severity:        r.Severity,
-			EnforceEligible: r.EnforceEligible,
-			Mode:            r.Mode,
+			RuleVersion:           r.Version,
+			Severity:              r.Severity,
+			EnforceEligible:       r.EnforceEligible,
+			Mode:                  r.Mode,
+			DefinitionFingerprint: r.DefinitionFingerprint,
 		}
 	}
 	ids := make([]string, 0, len(base)+len(cand))
@@ -509,6 +531,9 @@ func diffCatalogs(baseline, candidate *rule.Engine) ([]CatalogChange, CatalogSum
 			}
 			if b.Mode != c.Mode {
 				kinds = append(kinds, ChangeCatalogMode)
+			}
+			if b.DefinitionFingerprint != c.DefinitionFingerprint {
+				kinds = append(kinds, ChangeCatalogDefinition)
 			}
 			if len(kinds) > 0 {
 				summary.Changed++

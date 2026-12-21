@@ -167,13 +167,14 @@ type compareTextSink struct {
 	w io.Writer
 }
 
-// textSafe keeps echoed identifiers, versions, and diagnostics on one line in
-// human-readable output. Fixture events and rule metadata can contain control
-// characters; JSON output already escapes them, so text mode quotes any value
-// that would otherwise inject lines or terminal control sequences.
+// textSafe keeps echoed identifiers, versions, and diagnostics on one line and
+// visually unambiguous in human-readable output. Fixture events and rule
+// metadata can contain control, line-separator, bidi-format, or other
+// non-printable characters; JSON output already escapes them, so text mode
+// quotes any value containing such a rune instead of echoing it raw.
 func textSafe(value string) string {
 	if !strings.ContainsFunc(value, func(r rune) bool {
-		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+		return !unicode.IsPrint(r)
 	}) {
 		return value
 	}
@@ -230,8 +231,12 @@ func formatCatalogEntry(entry *policyimpact.CatalogEntry) string {
 	if entry == nil {
 		return "-"
 	}
-	return fmt.Sprintf("v=%s sev=%s enforce_eligible=%t mode=%s",
-		textSafe(entry.RuleVersion), textSafe(entry.Severity), entry.EnforceEligible, entry.Mode)
+	fingerprint := entry.DefinitionFingerprint
+	if len(fingerprint) > 12 {
+		fingerprint = fingerprint[:12]
+	}
+	return fmt.Sprintf("v=%s sev=%s enforce_eligible=%t mode=%s def=%s",
+		textSafe(entry.RuleVersion), textSafe(entry.Severity), entry.EnforceEligible, entry.Mode, textSafe(fingerprint))
 }
 
 func formatMatchState(state *policyimpact.MatchState) string {
@@ -244,7 +249,7 @@ func formatMatchState(state *policyimpact.MatchState) string {
 
 func writeCompareSummaryText(w io.Writer, s policyimpact.Summary) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "policy impact summary: status=%s gate_outcome=%s\n", s.Status, s.GateOutcome)
+	fmt.Fprintf(&b, "policy impact summary: status=%s evaluation=%s gate_outcome=%s\n", s.Status, s.Evaluation, s.GateOutcome)
 	fmt.Fprintf(&b, "events compared=%d changed=%d\n", s.EventsCompared, s.EventsWithChanges)
 	fmt.Fprintf(&b, "catalog added=%d removed=%d changed=%d\n", s.Catalog.Added, s.Catalog.Removed, s.Catalog.Changed)
 	fmt.Fprintf(&b, "matches baseline=%d candidate=%d unchanged=%d\n", s.BaselineMatches, s.CandidateMatches, s.UnchangedMatches)
@@ -257,6 +262,14 @@ func writeCompareSummaryText(w io.Writer, s policyimpact.Summary) error {
 		s.Coverage.CandidateShellParse.OK, s.Coverage.CandidateShellParse.Degraded, s.Coverage.CandidateShellParse.Unusable,
 		s.Coverage.Regressions, s.Coverage.Improvements,
 		s.Coverage.BaselineSequenceTrackerActive, s.Coverage.CandidateSequenceTrackerActive)
+	switch s.Evaluation {
+	case policyimpact.EvaluationDegraded:
+		b.WriteString("coverage_note shell analysis was degraded on at least one side; shell-dependent matches may be incomplete\n")
+	case policyimpact.EvaluationIncomplete:
+		b.WriteString("coverage_note shell analysis was unusable on at least one side; shell-dependent rules were not fully evaluated\n")
+	case policyimpact.EvaluationIndeterminate:
+		b.WriteString("coverage_note comparison stopped before completion; result is indeterminate\n")
+	}
 	if len(s.Gates) > 0 {
 		parts := make([]string, 0, len(s.Gates))
 		for _, gate := range s.Gates {

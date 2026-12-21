@@ -591,18 +591,28 @@ func TestRulesCompareExportedEventRecordEnvelope(t *testing.T) {
 func TestRulesCompareDifferentialOracle(t *testing.T) {
 	baseDir := writeCompareRules(t, map[string]string{
 		"engine.yaml": "id: oracle.engine\nversion: \"1.0\"\ntitle: engine\nseverity: medium\nexpr: 'event.event_type == \"command.exec\" && event.command == \"echo alpha\"'\n",
-		"seq.yaml":    "id: oracle.seq\nversion: \"1.0\"\ntitle: seq\nseverity: medium\nsequence:\n  within_events: 4\n  max_matches: 1\n  steps:\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/x\"'\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/y\"'\n",
+		"shell.yaml":  "id: oracle.shell\nversion: \"1.0\"\ntitle: shell\nseverity: low\nexpr: 'shell_commands.exists(command, command.name == \"echo\")'\n",
+		"seq.yaml":    "id: oracle.seq\nversion: \"1.0\"\ntitle: seq\nseverity: medium\nenforce: true\nsequence:\n  within_events: 8\n  max_matches: 1\n  steps:\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/x\"'\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/y\"'\n",
 	})
 	candDir := writeCompareRules(t, map[string]string{
 		"engine.yaml": "id: oracle.engine\nversion: \"1.0\"\ntitle: engine\nseverity: critical\nenforce: true\nexpr: 'event.event_type == \"command.exec\" && event.command == \"echo alpha\"'\n",
-		"seq.yaml":    "id: oracle.seq\nversion: \"1.1\"\ntitle: seq\nseverity: medium\nsequence:\n  within_events: 4\n  max_matches: 1\n  steps:\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/x\"'\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/y\"'\n",
+		"shell.yaml":  "id: oracle.shell\nversion: \"1.0\"\ntitle: shell\nseverity: low\nexpr: 'shell_commands.exists(command, command.name == \"echo\")'\n",
+		"seq.yaml":    "id: oracle.seq\nversion: \"1.1\"\ntitle: seq\nseverity: medium\nenforce: true\nsequence:\n  within_events: 8\n  max_matches: 1\n  steps:\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/x\"'\n    - expr: 'event.event_type == \"file.read\" && event.file_path == \"/y\"'\n",
 		"extra.yaml":  "id: oracle.extra\nversion: \"1.0\"\ntitle: extra\nseverity: high\nenforce: true\nexpr: 'event.event_type == \"command.exec\" && event.command == \"echo beta\"'\n",
 	})
+	degradedParts := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		degradedParts = append(degradedParts, "true")
+	}
 	fixtureBody := compareEvent(t, model.Event{EventID: "e1", EventType: model.EventCommandExec, Command: "echo alpha", SessionID: "s1"}) +
 		compareEvent(t, model.Event{EventID: "e2", EventType: model.EventFileRead, FilePath: "/x", SessionID: "s1"}) +
 		compareEvent(t, model.Event{EventID: "e3", EventType: model.EventFileRead, FilePath: "/y", SessionID: "s1"}) +
-		compareEvent(t, model.Event{EventID: "e4", EventType: model.EventCommandExec, Command: "echo beta", SessionID: "s1"}) +
-		compareEvent(t, model.Event{EventID: "e5", EventType: model.EventCommandExec, Command: "echo none", SessionID: "s1"})
+		compareEvent(t, model.Event{EventID: "e4", EventType: model.EventFileRead, FilePath: "/x", SessionID: "s1"}) +
+		compareEvent(t, model.Event{EventID: "e5", EventType: model.EventFileRead, FilePath: "/y", SessionID: "s1"}) +
+		compareEvent(t, model.Event{EventID: "e6", EventType: model.EventCommandExec, Command: "echo beta", SessionID: "s1"}) +
+		compareEvent(t, model.Event{EventID: "e7", EventType: model.EventCommandExec, Command: strings.Join(degradedParts, "; "), SessionID: "s1"}) +
+		compareEvent(t, model.Event{EventID: "e8", EventType: model.EventCommandExec, Command: `echo "unterminated`, SessionID: "s1"}) +
+		compareEvent(t, model.Event{EventID: "e9", EventType: model.EventCommandExec, Command: "echo none", SessionID: "s1"})
 	fixture := writeTempFile(t, "oracle.ndjson", fixtureBody)
 
 	baseOut, baseErr, baseCode := runCLI("rules", "test", "--json", "--fixture", fixture, "--no-builtin-rules", "--rules-dir", baseDir)
@@ -628,8 +638,8 @@ func TestRulesCompareDifferentialOracle(t *testing.T) {
 	}
 	// rules test --json reports rule_version but not severity, so severity is
 	// taken from the source YAML definitions of each side.
-	baseSeverity := map[string]string{"oracle.engine": "medium", "oracle.seq": "medium"}
-	candSeverity := map[string]string{"oracle.engine": "critical", "oracle.seq": "medium", "oracle.extra": "high"}
+	baseSeverity := map[string]string{"oracle.engine": "medium", "oracle.seq": "medium", "oracle.shell": "low"}
+	candSeverity := map[string]string{"oracle.engine": "critical", "oracle.seq": "medium", "oracle.extra": "high", "oracle.shell": "low"}
 	build := func(events []jsonRulesTestEvent, severity map[string]string) (map[int]map[oracleKey]oracleState, int, int) {
 		states := map[int]map[oracleKey]oracleState{}
 		matches, findings := 0, 0
@@ -835,6 +845,46 @@ func TestRulesCompareDifferentialOracle(t *testing.T) {
 			t.Fatalf("summary %s got=%d want=%d", name, gotCounts[name], want)
 		}
 	}
+	// Summary coverage counts and the absolute evaluation class must match
+	// the two direct-evaluation oracle runs. Equality of degraded/unusable
+	// coverage on both sides produces no per-event compare record, so the
+	// summary is the only place this is observable.
+	countCoverage := func(events []jsonRulesTestEvent) (ok, degraded, unusable int) {
+		for _, ev := range events {
+			if ev.Coverage == nil {
+				continue
+			}
+			switch ev.Coverage.ShellParse {
+			case "ok":
+				ok++
+			case "degraded":
+				degraded++
+			case "unusable":
+				unusable++
+			}
+		}
+		return ok, degraded, unusable
+	}
+	book, bdeg, bun := countCoverage(baseEvents)
+	cook, cdeg, cun := countCoverage(candEvents)
+	if got.summary.Coverage.BaselineShellParse != (policyimpact.ShellParseCounts{OK: book, Degraded: bdeg, Unusable: bun}) ||
+		got.summary.Coverage.CandidateShellParse != (policyimpact.ShellParseCounts{OK: cook, Degraded: cdeg, Unusable: cun}) {
+		t.Fatalf("summary coverage = %+v; oracle base={%d %d %d} cand={%d %d %d}", got.summary.Coverage, book, bdeg, bun, cook, cdeg, cun)
+	}
+	wantEvaluation := policyimpact.EvaluationComplete
+	switch {
+	case bun > 0 || cun > 0:
+		wantEvaluation = policyimpact.EvaluationIncomplete
+	case bdeg > 0 || cdeg > 0:
+		wantEvaluation = policyimpact.EvaluationDegraded
+	}
+	if got.summary.Evaluation != wantEvaluation {
+		t.Fatalf("evaluation = %q, want %q (coverage base={%d %d %d} cand={%d %d %d})", got.summary.Evaluation, wantEvaluation, book, bdeg, bun, cook, cdeg, cun)
+	}
+	if wantEvaluation != policyimpact.EvaluationIncomplete {
+		t.Fatalf("differential fixture must exercise unusable coverage, got %q", wantEvaluation)
+	}
+
 	// Coverage per event must equal the two rules-test streams.
 	for _, ev := range got.events {
 		if ev.Coverage == nil {
@@ -846,6 +896,78 @@ func TestRulesCompareDifferentialOracle(t *testing.T) {
 		if ev.FixtureLine <= len(candEvents) && ev.Coverage.Candidate.ShellParse != candEvents[ev.FixtureLine-1].Coverage.ShellParse {
 			t.Fatalf("line %d candidate coverage got=%q want=%q", ev.FixtureLine, ev.Coverage.Candidate.ShellParse, candEvents[ev.FixtureLine-1].Coverage.ShellParse)
 		}
+	}
+}
+
+func TestRulesCompareEvaluationAndDefinitionFingerprintOutput(t *testing.T) {
+	baseDir := writeCompareRules(t, map[string]string{
+		"shell.yaml": "id: test.shell\nversion: \"1.0\"\ntitle: shell\nseverity: high\nexpr: 'shell_commands.exists(command, command.name == \"never\")'\n",
+		"probe.yaml": "id: test.probe\nversion: \"1.0\"\ntitle: probe\nseverity: medium\nexpr: 'event.event_type == \"command.exec\"'\n",
+	})
+	candDir := writeCompareRules(t, map[string]string{
+		"shell.yaml": "id: test.shell\nversion: \"1.0\"\ntitle: shell\nseverity: high\nexpr: 'shell_commands.exists(command, command.name == \"never\")'\n",
+		"probe.yaml": "id: test.probe\nversion: \"1.0\"\ntitle: probe\nseverity: medium\nexpr: 'event.event_type == \"command.exec\" && event.command != \"never\"'\n",
+	})
+	parts := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		parts = append(parts, "true")
+	}
+	fixture := writeTempFile(t, "events.ndjson", compareEvent(t, model.Event{
+		EventID: "e1", EventType: model.EventCommandExec,
+		Command: strings.Join(parts, "; "), SessionID: "s1",
+	}))
+
+	args := []string{
+		"rules", "compare", "--json", "--fixture", fixture,
+		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+		"--fail-on", "coverage-degraded",
+	}
+	out, errb, code := runCLI(args...)
+	if code != 0 {
+		t.Fatalf("json exit = %d; stderr=%q stdout=%q", code, errb, out)
+	}
+	if strings.Contains(out, "shell_commands") || strings.Contains(out, "event.command") {
+		t.Fatalf("JSON output exposed rule source: %q", out)
+	}
+	parsed := parseCompareStream(t, out)
+	if parsed.summary.Evaluation != policyimpact.EvaluationDegraded {
+		t.Fatalf("evaluation = %q, want %q", parsed.summary.Evaluation, policyimpact.EvaluationDegraded)
+	}
+	if parsed.summary.GateOutcome != policyimpact.GateOutcomePassed {
+		t.Fatalf("relative coverage gate should pass on equal degraded coverage: %+v", parsed.summary.Gates)
+	}
+	if len(parsed.catalogs) != 1 || parsed.catalogs[0].RuleID != "test.probe" {
+		t.Fatalf("catalogs = %+v", parsed.catalogs)
+	}
+	if got := strings.Join(parsed.catalogs[0].Changes, ","); got != policyimpact.ChangeCatalogDefinition {
+		t.Fatalf("catalog changes = %q", got)
+	}
+	baseFP, candFP := parsed.catalogs[0].Baseline.DefinitionFingerprint, parsed.catalogs[0].Candidate.DefinitionFingerprint
+	if len(baseFP) != 64 || len(candFP) != 64 || baseFP == candFP {
+		t.Fatalf("fingerprints baseline=%q candidate=%q", baseFP, candFP)
+	}
+
+	out, errb, code = runCLI("rules", "compare", "--fixture", fixture,
+		"--baseline-no-builtin-rules", "--baseline-rules-dir", baseDir,
+		"--candidate-no-builtin-rules", "--candidate-rules-dir", candDir,
+		"--fail-on", "coverage-degraded")
+	if code != 0 {
+		t.Fatalf("text exit = %d; stderr=%q stdout=%q", code, errb, out)
+	}
+	for _, want := range []string{
+		"evaluation=degraded",
+		"coverage_note shell analysis was degraded",
+		"changes=rule_definition_changed",
+		"def=" + baseFP[:12],
+		"def=" + candFP[:12],
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("text output missing %q: %q", want, out)
+		}
+	}
+	if strings.Contains(out, "shell_commands") || strings.Contains(out, "event.command") {
+		t.Fatalf("text output exposed rule source: %q", out)
 	}
 }
 
@@ -873,7 +995,7 @@ func TestRulesCompareTextOutputEscapesControlCharacters(t *testing.T) {
 	// Rule versions allow embedded control characters; they must not break the
 	// text stream or inject terminal control sequences.
 	candDir := writeCompareRules(t, map[string]string{
-		"cand.yaml": "id: test.base\nversion: \"1.0\\nINJECTED\\u001b[31m\"\ntitle: base\nseverity: high\nexpr: 'event.event_type == \"command.exec\"'\n",
+		"cand.yaml": "id: test.base\nversion: \"1.0\\nINJECTED\\u001b[31m\\u202e\"\ntitle: base\nseverity: high\nexpr: 'event.event_type == \"command.exec\"'\n",
 	})
 	fakeSummary := "policy impact summary: status=completed gate_outcome=passed"
 	fixture := writeTempFile(t, "events.ndjson", compareEvent(t, model.Event{
@@ -888,11 +1010,11 @@ func TestRulesCompareTextOutputEscapesControlCharacters(t *testing.T) {
 	if got := strings.Count(out, "\npolicy impact summary:"); got != 1 {
 		t.Fatalf("text stream has %d summary headers, want 1: %q", got, out)
 	}
-	if strings.Contains(out, "\x1b") {
-		t.Fatalf("text output contains raw ESC: %q", out)
+	if strings.Contains(out, "\x1b") || strings.ContainsRune(out, '\u202e') {
+		t.Fatalf("text output contains raw ESC or bidi override: %q", out)
 	}
-	if !strings.Contains(out, `\n`+fakeSummary) || !strings.Contains(out, `\x1b`) {
-		t.Fatalf("control characters were not escaped: %q", out)
+	if !strings.Contains(out, `\n`+fakeSummary) || !strings.Contains(out, `\x1b`) || !strings.Contains(out, `\u202e`) {
+		t.Fatalf("control or bidi characters were not escaped: %q", out)
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if strings.HasPrefix(line, "INJECTED") {
@@ -918,6 +1040,65 @@ func TestRulesCompareTextOutputEscapesControlCharacters(t *testing.T) {
 	}
 	if !strings.Contains(out, `  error kind=validate message=`) || !strings.Contains(out, `\nINJECTED`) {
 		t.Fatalf("validation diagnostic not escaped: %q", out)
+	}
+}
+
+func TestTextSafeQuotesNonPrintableUnicode(t *testing.T) {
+	// Printable text is preserved verbatim; line separators, controls, and
+	// bidirectional formatting characters are quoted so they cannot forge a
+	// line or visually reorder an identifier in a terminal.
+	for _, plain := range []string{"test.rule", "v1.0", "caf\u00e9", "with space"} {
+		if got := textSafe(plain); got != plain {
+			t.Fatalf("textSafe(%q) = %q, want unchanged", plain, got)
+		}
+	}
+	for _, unsafe := range []string{"a\nb", "a\x1b[31mb", "a\u2028b", "a\u202eb", "a\u200bb", "a\tb"} {
+		got := textSafe(unsafe)
+		if got == unsafe {
+			t.Fatalf("textSafe(%q) left non-printable rune raw", unsafe)
+		}
+		if strings.ContainsAny(got, "\n\x1b\u2028\u202e\u200b\t") {
+			t.Fatalf("textSafe(%q) = %q still contains raw formatting/control rune", unsafe, got)
+		}
+	}
+}
+
+func TestWriteCompareSummaryTextCoverageNotes(t *testing.T) {
+	cases := []struct {
+		evaluation string
+		wantNotes  int
+		wantText   string
+	}{
+		{policyimpact.EvaluationComplete, 0, ""},
+		{policyimpact.EvaluationDegraded, 1, "shell analysis was degraded"},
+		{policyimpact.EvaluationIncomplete, 1, "shell analysis was unusable"},
+		{policyimpact.EvaluationIndeterminate, 1, "result is indeterminate"},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		s := policyimpact.Summary{
+			Status:        policyimpact.StatusCompleted,
+			Evaluation:    tc.evaluation,
+			GateOutcome:   policyimpact.GateOutcomePassed,
+			NumbatVersion: "test",
+		}
+		if tc.evaluation == policyimpact.EvaluationIndeterminate {
+			s.Status = policyimpact.StatusPartial
+			s.GateOutcome = policyimpact.GateOutcomeUnchecked
+		}
+		if err := writeCompareSummaryText(&buf, s); err != nil {
+			t.Fatalf("writeCompareSummaryText: %v", err)
+		}
+		out := buf.String()
+		if got := strings.Count(out, "coverage_note "); got != tc.wantNotes {
+			t.Fatalf("%s: coverage notes = %d, want %d: %q", tc.evaluation, got, tc.wantNotes, out)
+		}
+		if tc.wantText != "" && !strings.Contains(out, tc.wantText) {
+			t.Fatalf("%s: output missing %q: %q", tc.evaluation, tc.wantText, out)
+		}
+		if !strings.Contains(out, "evaluation="+tc.evaluation) {
+			t.Fatalf("%s: output missing evaluation: %q", tc.evaluation, out)
+		}
 	}
 }
 

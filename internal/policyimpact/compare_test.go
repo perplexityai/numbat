@@ -149,8 +149,8 @@ func TestCompareIdenticalPolicies(t *testing.T) {
 	if summary.Status != StatusCompleted {
 		t.Fatalf("status = %q", summary.Status)
 	}
-	if summary.GateOutcome != GateOutcomePassed {
-		t.Fatalf("gate_outcome = %q, want passed", summary.GateOutcome)
+	if summary.GateOutcome != GateOutcomePassed || summary.Evaluation != EvaluationComplete {
+		t.Fatalf("gate_outcome = %q evaluation = %q", summary.GateOutcome, summary.Evaluation)
 	}
 	if summary.EventsCompared != 2 || summary.EventsWithChanges != 0 {
 		t.Fatalf("events compared=%d changed=%d", summary.EventsCompared, summary.EventsWithChanges)
@@ -408,6 +408,48 @@ func TestCompareRuleModeChange(t *testing.T) {
 	}
 	if !sawSequence {
 		t.Fatalf("expected sequence via in changes: %+v", sink.events)
+	}
+}
+
+func TestCompareCatalogDefinitionChange(t *testing.T) {
+	base := mustEngine(t, rule.Rule{ID: "test.rule", Version: "1.0", Severity: model.SeverityHigh, Title: "Rule", Expr: `event.command == "echo a"`})
+	cand := mustEngine(t, rule.Rule{ID: "test.rule", Version: "1.0", Severity: model.SeverityHigh, Title: "Rule", Expr: `event.command == "echo b"`})
+	summary, sink := runCompare(t, "", base, cand, GateNewFinding)
+	if summary.Status != StatusCompleted || summary.GateOutcome != GateOutcomePassed {
+		t.Fatalf("catalog-only change must not fail event gates: %+v", summary)
+	}
+	if summary.Catalog.Changed != 1 || len(sink.catalogs) != 1 {
+		t.Fatalf("catalog summary=%+v changes=%+v", summary.Catalog, sink.catalogs)
+	}
+	change := sink.catalogs[0]
+	if !hasChange(change.Changes, ChangeCatalogDefinition) {
+		t.Fatalf("catalog changes = %+v, want %s", change.Changes, ChangeCatalogDefinition)
+	}
+	if change.Baseline == nil || change.Candidate == nil {
+		t.Fatalf("catalog entries = %+v", change)
+	}
+	if change.Baseline.DefinitionFingerprint == "" || change.Candidate.DefinitionFingerprint == "" ||
+		change.Baseline.DefinitionFingerprint == change.Candidate.DefinitionFingerprint {
+		t.Fatalf("definition fingerprints baseline=%q candidate=%q", change.Baseline.DefinitionFingerprint, change.Candidate.DefinitionFingerprint)
+	}
+	if hasChange(change.Changes, ChangeCatalogVersion) || hasChange(change.Changes, ChangeCatalogSeverity) ||
+		hasChange(change.Changes, ChangeCatalogEnforce) || hasChange(change.Changes, ChangeCatalogMode) {
+		t.Fatalf("unexpected unrelated catalog changes: %+v", change.Changes)
+	}
+
+	// Title/description-only edits are cosmetic and produce no catalog change.
+	cosmetic := mustEngine(t, rule.Rule{ID: "test.rule", Version: "1.0", Severity: model.SeverityHigh, Title: "Renamed", Description: "Changed", Expr: `event.command == "echo a"`})
+	summary, sink = runCompare(t, "", base, cosmetic)
+	if summary.Catalog != (CatalogSummary{}) || len(sink.catalogs) != 0 {
+		t.Fatalf("cosmetic edit produced catalog change: summary=%+v catalogs=%+v", summary.Catalog, sink.catalogs)
+	}
+
+	// Sequence definition edits are also visible under the same catalog id.
+	seqBase := mustEngine(t, sequenceRule("chain.def", 1, false, pathStep("/a"), pathStep("/b")))
+	seqCand := mustEngine(t, sequenceRule("chain.def", 1, false, pathStep("/a"), pathStep("/c")))
+	summary, sink = runCompare(t, "", seqBase, seqCand)
+	if summary.Catalog.Changed != 1 || len(sink.catalogs) != 1 || !hasChange(sink.catalogs[0].Changes, ChangeCatalogDefinition) {
+		t.Fatalf("sequence definition change: summary=%+v catalogs=%+v", summary.Catalog, sink.catalogs)
 	}
 }
 

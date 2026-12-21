@@ -77,12 +77,13 @@ const (
 
 // Catalog change kinds attached to a CatalogChange.
 const (
-	ChangeRuleAdded       = "rule_added"
-	ChangeRuleRemoved     = "rule_removed"
-	ChangeCatalogVersion  = "rule_version_changed"
-	ChangeCatalogSeverity = "rule_severity_changed"
-	ChangeCatalogEnforce  = "rule_enforcement_eligibility_changed"
-	ChangeCatalogMode     = "rule_mode_changed"
+	ChangeRuleAdded         = "rule_added"
+	ChangeRuleRemoved       = "rule_removed"
+	ChangeCatalogVersion    = "rule_version_changed"
+	ChangeCatalogSeverity   = "rule_severity_changed"
+	ChangeCatalogEnforce    = "rule_enforcement_eligibility_changed"
+	ChangeCatalogMode       = "rule_mode_changed"
+	ChangeCatalogDefinition = "rule_definition_changed"
 )
 
 // Coverage change labels.
@@ -146,6 +147,15 @@ const (
 	GateOutcomePassed       = "passed"
 	GateOutcomeFailed       = "failed"
 	GateOutcomeUnchecked    = "unchecked"
+)
+
+// Evaluation confidence classes for a completed or stopped run. They keep
+// coverage uncertainty separate from gate outcomes and from stream status.
+const (
+	EvaluationComplete      = "complete"
+	EvaluationDegraded      = "degraded"
+	EvaluationIncomplete    = "incomplete"
+	EvaluationIndeterminate = "indeterminate"
 )
 
 // MatchState is one side's observed state for a (fixture line, event id, rule
@@ -215,11 +225,15 @@ type EventResult struct {
 }
 
 // CatalogEntry is one side's policy attributes for a compiled rule.
+// DefinitionFingerprint is the structural SHA-256 digest reported by
+// rule.CatalogRule; it exposes definition changes without rule source and is
+// not a semantic equivalence proof.
 type CatalogEntry struct {
-	RuleVersion     string `json:"rule_version"`
-	Severity        string `json:"severity"`
-	EnforceEligible bool   `json:"enforcement_eligible"`
-	Mode            string `json:"mode"`
+	RuleVersion           string `json:"rule_version"`
+	Severity              string `json:"severity"`
+	EnforceEligible       bool   `json:"enforcement_eligible"`
+	Mode                  string `json:"mode"`
+	DefinitionFingerprint string `json:"definition_fingerprint"`
 }
 
 // CatalogChange is one effective-catalog difference, emitted sorted by rule id.
@@ -275,6 +289,7 @@ type Summary struct {
 	Type                          string          `json:"type"`
 	SchemaVersion                 string          `json:"schema_version"`
 	Status                        string          `json:"status"`
+	Evaluation                    string          `json:"evaluation"`
 	GateOutcome                   string          `json:"gate_outcome"`
 	EventsCompared                int             `json:"events_compared"`
 	EventsWithChanges             int             `json:"events_with_changes"`
